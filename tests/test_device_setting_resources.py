@@ -19,7 +19,9 @@ struct muse_device_command_t {int kind,value;};
 static constexpr int pdTRUE=1,pdPASS=1,portMAX_DELAY=-1,tskNO_AFFINITY=-1,MALLOC_CAP_INTERNAL=1,MALLOC_CAP_8BIT=2;
 static bool queued=false,given=false,fail_start=false;static muse_device_command_t pending;
 static int created=0,deleted=0,volume=60,speed=1,brightness=85;static bool speaker=true;
-static size_t strlcpy(char *d,const char *s,size_t n){if(n)snprintf(d,n,"%s",s);return strlen(s);}
+// Newer libc versions declare strlcpy; keep the host stub in its own namespace.
+static size_t host_strlcpy(char *d,const char *s,size_t n){if(n)snprintf(d,n,"%s",s);return strlen(s);}
+#define strlcpy host_strlcpy
 static QueueHandle_t xQueueCreate(int,size_t){return (void*)1;}
 static SemaphoreHandle_t xSemaphoreCreateBinary(){return (void*)2;}
 static void vQueueDelete(void*){}static void vSemaphoreDelete(void*){}

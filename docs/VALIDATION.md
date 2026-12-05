@@ -6,7 +6,7 @@ certification of every installation or a promise about all future upstream versi
 
 ## Publication checks — 0.17.2
 
-- The complete final source suite passed **341 tests** on Python 3.12 in an isolated Linux container, including the native C/C++ checks skipped on Windows. The file-batch host harness now includes the production diagnostics header and its existing non-device stubs; no test assertions were removed.
+- The complete final source suite passed **341 tests** on Python 3.12 in an isolated Linux container, including the native C/C++ checks skipped on Windows. The file-batch host harness now includes the production diagnostics header and its existing non-device stubs. The settings-worker harness gives its string-copy stub a distinct name to avoid colliding with newer libc declarations. No test assertions were removed.
 - Publication hygiene and staged whitespace checks passed. The four new screenshots were visually reviewed, metadata removed, and their exact hashes pinned. Account/status strips were cropped from the two story images. Personal configuration labels were replaced with generic wording in the public source only.
 - The README, offline guide and story guide document the installed controls. The screenshot notes distinguish actual captures from illustrations and state the captured editions. No new firmware was installed for this documentation publication.
 
