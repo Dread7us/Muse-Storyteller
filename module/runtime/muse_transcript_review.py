@@ -35,8 +35,9 @@ def atomic(path,obj):
  os.replace(tmp,path)
 
 def review(folder,idle,client_factory=None):
- from muse_local_cleaner import LocalCleaner
- client_factory=client_factory or LocalCleaner
+ if client_factory is None:
+  from muse_local_cleaner import LocalCleaner
+  client_factory=LocalCleaner
  source=folder/'transcript.txt';target=folder/'reviewed.txt';progress=folder/'review.json';partial=folder/'reviewed.txt.part'
  fingerprint=[source.stat().st_size,source.stat().st_mtime_ns]
  previous=status(folder)
@@ -72,7 +73,7 @@ def review(folder,idle,client_factory=None):
      report['chunks']+=1;report['learned']+=int(prepared!=raw);report['rejected']+=int(rejected);report['offset']=dst.tell();atomic(progress,report)
    dst.flush();os.fsync(dst.fileno())
   check();os.replace(partial,target);report['status']='complete';atomic(progress,report)
- except ReviewDeferred:
+ except (ReviewDeferred,BlockingIOError):
   report['status']='deferred';atomic(progress,report)
  except Exception:
   report['status']='error';atomic(progress,report)

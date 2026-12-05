@@ -1,6 +1,22 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "muse_conversation_model.h"
 #include <string.h>
+bool muse_conversation_model_update(muse_conversation_model_t *m,uint32_t id,const char *text){
+    if(!m||!id||!text||!*text)return false;
+    size_t n=strlen(text);if(n>MUSE_CONVERSATION_TEXT_MAX)return false;
+    size_t at=0;
+    for(unsigned i=0;i<m->count;i++){
+        size_t old=m->lengths[i];
+        if(m->ids[i]==id){
+            size_t head=!memcmp(m->text+at,"You:\n",5)?5:6,need=head+n+2;
+            if(m->len-old+need>=sizeof(m->text))return false;
+            memmove(m->text+at+need,m->text+at+old,m->len-at-old+1);
+            memcpy(m->text+at+head,text,n);memcpy(m->text+at+head+n,"\n\n",2);
+            m->len=m->len-old+need;m->lengths[i]=need;return true;
+        }
+        at+=old;
+    }return false;
+}
 bool muse_conversation_model_add(muse_conversation_model_t *m, bool user, const char *text)
 {
     if (!m || !text || !*text) return false;

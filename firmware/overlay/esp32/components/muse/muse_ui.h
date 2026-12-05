@@ -39,6 +39,11 @@ bool muse_ui_face_active(void);
 
 /* Slide back to the face (e.g. when a talk starts). */
 void muse_ui_show_face(void);
+void muse_ui_start_live(void);
+/* Display-task-only: bind a local reader image; detaches itself on deletion. */
+void muse_ui_story_bind(void *image);
+void muse_ui_story_local_next(void);
+void muse_ui_show_story(void);
 /* Queue a Back (-1) or Forward (+1) edge; safe from the input task. */
 void muse_ui_navigation(int direction);
 void muse_ui_recorder_wake(void);
@@ -84,6 +89,9 @@ void muse_ui_bench_demo(bool enabled);
 
 #if CONFIG_MUSE_MODULE_LLM
 void muse_ui_preview_volume(int pct);
+/* Display task: offline full-screen reader; PTT edges may arrive from input. */
+void muse_ui_open_transcribe(void);
+void muse_ui_transcribe_ptt(bool down);
 typedef struct {uint32_t frames,phase,age_ms,chars,layout_fallbacks,display_event,display_event_age_ms;} muse_ui_reader_diag_t;
 void muse_ui_reader_diagnostic(muse_ui_reader_diag_t *out);
 /* A verified account source may publish a short-lived usage snapshot.

@@ -22,13 +22,16 @@ extern "C" {
 typedef struct {
     char *data;
     size_t cap, len;
-    bool dropping;
+    bool dropping, object, quoted, escaped;
+    unsigned depth;
 } muse_llm_framer_t;
 
 typedef void (*muse_llm_frame_fn)(const char *frame, size_t len, void *ctx);
 
 void muse_llm_framer_init(muse_llm_framer_t *f, char *data, size_t cap);
-/* Newline-delimited frames; an oversized frame is dropped through its newline. */
+/* Complete JSON objects may be adjacent: the stock router's system errors do
+ * not always end in a newline. Strings/escapes protect embedded braces. Invalid
+ * or oversized lines still drop through their newline; replies remain strict. */
 void muse_llm_framer_feed(muse_llm_framer_t *f, const void *data, size_t len,
                           muse_llm_frame_fn frame, void *ctx);
 

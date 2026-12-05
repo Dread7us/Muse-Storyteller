@@ -35,6 +35,7 @@
 #include "muse_input.h"
 #include "muse_mem.h"
 #include "muse_settings.h"
+#include "muse_settings_ui.h"
 #include "muse_state.h"
 #include "muse_ui.h"
 #include "muse_wifi.h"
@@ -43,7 +44,9 @@
 #include "muse_conversation.h"
 #include "muse_memory.h"
 #include "muse_module_llm.h"
+#include "muse_notifications.h"
 #include "muse_module_llm_protocol.h"
+#include "muse_live.h"
 
 /* Text-only UART connection to the module's local speech bridge. The module
  * owns microphone and playback; Core2 I2S and cloud dictation stay unused. */
@@ -76,6 +79,13 @@ static void local_voice_task(void *unused)
         return;
     }
     for (;;) {
+        muse_notifications_audio_tick();
+        muse_live_tick();
+        if(muse_live_active()){
+            muse_input_event_t edge;
+            while(xQueueReceive(s_local_queue,&edge,0)==pdTRUE)if(edge.type==MUSE_PTT_DOWN)muse_live_action();
+            vTaskDelay(pdMS_TO_TICKS(2));continue;
+        }
         muse_module_llm_status_t status;
         muse_module_llm_status(&status);
         if (status.state == MUSE_MODULE_LLM_LISTENING && status.mic_active)
@@ -92,6 +102,10 @@ static void local_voice_task(void *unused)
         muse_input_event_t input;
         while (xQueueReceive(s_local_queue, &input, 0) == pdTRUE) {
             muse_state_poke();
+            if(muse_settings_ui_offline_active()){
+                if(input.type==MUSE_PTT_DOWN||input.type==MUSE_PTT_UP)muse_settings_ui_offline_ptt(input.type==MUSE_PTT_DOWN);
+                continue; /* Offline input must never fall through to Muse. */
+            }
             if (input.type == MUSE_PTT_DOWN) {
                 if(muse_memory_recorder_active()){muse_ui_recorder_wake();continue;}
                 if(muse_memory_switching()){muse_state_set_caption("OPENING CONVERSATION...");continue;}
@@ -99,6 +113,7 @@ static void local_voice_task(void *unused)
                 if(gate.state==MUSE_MODULE_LLM_DISCOVERING || gate.state==MUSE_MODULE_LLM_UNAVAILABLE || gate.state==MUSE_MODULE_LLM_NEEDS_MODELS){
                     held=false;local_status_caption();continue;
                 }
+                muse_notifications_stop();
                 muse_hatch_turn_cancel();
                 reply = done = turn_active = false;
                 shown_frames = 0;
@@ -117,6 +132,7 @@ static void local_voice_task(void *unused)
         }
         if (muse_module_llm_transcript(transcript, MUSE_LLM_TRANSCRIPT_MAX + 1)) {
             held = false;
+            if(muse_settings_ui_offline_active())continue;
             muse_conversation_add(true, transcript);
             if (muse_chat_recognized_turn(transcript)) {
                 turn_active = true;

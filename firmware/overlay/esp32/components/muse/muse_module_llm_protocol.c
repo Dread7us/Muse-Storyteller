@@ -24,14 +24,27 @@ void muse_llm_framer_feed(muse_llm_framer_t *f, const void *data, size_t len,
                 f->data[f->len] = '\0';
                 if (f->len) frame(f->data, f->len, ctx);
             }
-            f->len = 0;
-            f->dropping = false;
+            f->len = f->depth = 0;
+            f->dropping = f->object = f->quoted = f->escaped = false;
         } else if (!f->dropping) {
             if (!ch || f->len + 1 >= f->cap) {
                 f->dropping = true;
                 f->len = 0;
             } else {
                 f->data[f->len++] = (char)ch;
+                if(f->len==1)f->object=ch=='{';
+                if(f->object){
+                    if(f->quoted){
+                        if(f->escaped)f->escaped=false;
+                        else if(ch=='\\')f->escaped=true;
+                        else if(ch=='"')f->quoted=false;
+                    }else if(ch=='"')f->quoted=true;
+                    else if(ch=='{')f->depth++;
+                    else if(ch=='}'&&f->depth&&!--f->depth){
+                        f->data[f->len]='\0';frame(f->data,f->len,ctx);
+                        f->len=0;f->object=f->quoted=f->escaped=false;
+                    }
+                }
             }
         }
     }

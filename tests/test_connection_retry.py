@@ -26,6 +26,7 @@ def harness():
 #include <string>
 #include <vector>
 #include "muse_connection_retry.h"
+#include "muse_diagnostics.h"
 #define portENTER_CRITICAL(x) ((void)0)
 #define portEXIT_CRITICAL(x) ((void)0)
 enum {P_IDLE,P_CONNECTING,P_WAIT_REPLY,MUSE_CHAT_WAIT_CONNECTING,MUSE_HATCH_EV_HEARD,CMD_RETRY_CONNECTION,CMD_WAKE};
@@ -52,6 +53,7 @@ static void muse_wifi_apply(){++wifi_applies;}
 static void muse_wifi_keep_awake(bool on){s_chat_wifi_held=on;}
 static void emit(int,const char*){}
 static void forget_vm(){++refreshes;}
+static bool muse_link_wake_action(const char*,const char*){return true;}
 extern "C" bool muse_chat_cancel_wait(void);
 static bool ensure_connected(){
  ++connects;assert(!outcomes.empty());int status=outcomes.front();outcomes.erase(outcomes.begin());

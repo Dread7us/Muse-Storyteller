@@ -48,6 +48,11 @@
 #include "muse_settings_ui.h"
 #if CONFIG_MUSE_MODULE_LLM
 #include "muse_module_llm.h"
+#include "muse_diagnostics.h"
+#include "muse_notifications.h"
+#include "muse_story.h"
+#include "muse_live.h"
+#include "muse_live_text.h"
 #include "muse_native_voice.h"
 #include "muse_memory.h"
 #include "muse_status_model.h"
@@ -486,7 +491,7 @@ static bool update_wifi_nap(TickType_t now, bool paused)
     bool nap = paused && !muse_voice_notes_waiting()
                && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
 #if CONFIG_MUSE_MODULE_LLM
-    nap = nap && muse_chat_wait_state() == MUSE_CHAT_WAIT_NONE;
+    nap = nap && muse_chat_wait_state() == MUSE_CHAT_WAIT_NONE && !muse_notifications_background();
 #endif
     if (nap != napping) {
         napping = nap;
@@ -553,7 +558,7 @@ static void input_task(void *arg)
     for (;;) {
         unsigned ev = muse_board->poll_buttons() | atomic_exchange(&s_touch_talk_events, 0);
 #if CONFIG_MUSE_MODULE_LLM
-        if(muse_memory_recorder_active()){
+        if(muse_memory_recorder_active()&&!muse_settings_ui_offline_active()){
             unsigned wake=MUSE_BTN_TALK_PRESS|MUSE_BTN_NAV_BACK|MUSE_BTN_NAV_FORWARD|MUSE_BTN_AUX_PRESS;
             if(ev&wake){set_asleep(false,"recorder controls");muse_ui_recorder_wake();}
             ev&=~(wake|MUSE_BTN_TALK_RELEASE|MUSE_BTN_AUX_RELEASE);
@@ -826,6 +831,43 @@ static bool console_command(char *line, bool whole)
     if(!strncmp(line,"device.nativefile=",18)){char *end=NULL;unsigned long n=strtoul(line+18,&end,10);if(end&&!*end&&n<=1024*1024)muse_chat_native_file((uint32_t)n);return true;}
     if(!strncmp(line,"device.nativerange=",19)){char id[128]={0};unsigned offset=0;bool queued=sscanf(line+19,"%127[^,],%u",id,&offset)==2&&muse_chat_native_range(id,offset);printf("@native_range {\"queued\":%s}\n",queued?"true":"false");fflush(stdout);return true;}
     if (!strcmp(line,"device.nativeprobe")){printf("@native {\"queued\":%s}\n",muse_chat_native_probe()?"true":"false");fflush(stdout);return true;}
+    if(!strcmp(line,"story.status")){
+        unsigned generation,scene,ready,phase;muse_story_diagnostic(&generation,&scene,&ready,&phase);
+        printf("@story {\"generation\":%u,\"scene\":%u,\"ready\":%u,\"phase\":%u,\"mode\":%d}\n",generation,scene,ready,phase,muse_settings_story_art());fflush(stdout);return true;
+    }
+    if(!strcmp(line,"live.status")){muse_live_status_t s;muse_live_status(&s);unsigned u,r,p;muse_live_text_diagnostic(&u,&r,&p);printf("@live {\"active\":%s,\"ready\":%s,\"listening\":%s,\"playing\":%s,\"steps\":%u,\"heard\":%u,\"replies\":%u,\"error\":%u,\"user_chars\":%u,\"reply_chars\":%u,\"user_partials\":%u,\"input_frames\":%u,\"input_rejected\":%u,\"input_held\":%s,\"input_overflow\":%s,\"input_sending\":%s,\"input_talking\":%s,\"suppressed\":%u,\"reply_done\":%s,\"settled\":%s}\n",s.active?"true":"false",s.ready?"true":"false",s.listening?"true":"false",s.playing?"true":"false",s.steps,s.heard,s.replies,s.error,u,r,p,s.input_frames,s.input_rejected,s.input_held?"true":"false",s.input_overflow?"true":"false",s.input_sending?"true":"false",s.input_talking?"true":"false",s.suppressed,s.reply_done?"true":"false",s.settled?"true":"false");fflush(stdout);return true;}
+    if(!strcmp(line,"live.start")){muse_live_start();return true;}
+    if(!strcmp(line,"live.end")){muse_live_end();return true;}
+    if(!strcmp(line,"live.interrupt")){muse_live_interrupt();return true;}
+    if(!strcmp(line,"live.send")){muse_live_send_turn();return true;}
+    if(!strncmp(line,"live.fixture=",13)){printf("@live_fixture {\"ok\":%s}\n",muse_live_fixture(line+13)?"true":"false");fflush(stdout);return true;}
+    if(!strcmp(line,"story.next")){muse_story_next();return true;}
+    if(!strcmp(line,"story.clear")){muse_story_clear();return true;}
+    if(!strcmp(line,"story.test")){
+        muse_story_begin("a17c20261124b00c00000002",true);
+        muse_story_text("# The Blue Lantern\n\nA girl carried a blue lantern beside a moonlit river. Jade trees sheltered the water and a small bridge led toward the hills.\n\nBeyond the bridge a castle stood beneath the stars. Its kind keeper opened the library and showed her a map.\n\nAt dawn they climbed a mountain together. The lantern lit the path through the snow toward a peaceful village.\n\nHome at last, she set the blue lantern in the window. A little boat passed on the river beneath the sunrise.");return true;
+    }
+    if(!strcmp(line,"diagnostics.status")){
+        char *json=heap_caps_calloc(1,20000,MUSE_BIG_CAPS);
+        if(json){muse_diagnostics_json(json,20000);printf("@diagnostics %s\n",json);free(json);fflush(stdout);}return true;
+    }
+    if(!strcmp(line,"updates.status")){char out[768];muse_notifications_json(out,sizeof(out));printf("@updates %s\n",out);fflush(stdout);return true;}
+    if(!strcmp(line,"updates.clear_test")){
+        muse_notifications_view_t *v=heap_caps_calloc(1,sizeof(*v),MUSE_BIG_CAPS);
+        if(v){muse_notifications_copy(v);for(unsigned i=0;i<MUSE_NOTIFY_COUNT;i++)if(!strcmp(v->items[i].id,"public-update-fixture-0140")||!strcmp(v->items[i].id,"public-native-update-0140")||!strcmp(v->items[i].id,"public-reminder-0140")||!strcmp(v->items[i].id,"public-long-update-0141")||!strcmp(v->items[i].text,"Your blue lantern reminder is due.\n\nIt fired at 5:01 p.m. and the gadget acknowledged it."))muse_notifications_delete(i);free(v);}return true;
+    }
+    if(!strcmp(line,"updates.full_test")){
+        muse_notifications_view_t *v=heap_caps_calloc(1,sizeof(*v),MUSE_BIG_CAPS);char *text=heap_caps_malloc(8193,MUSE_BIG_CAPS);
+        if(v&&text){muse_notifications_copy(v);for(unsigned i=0;i<MUSE_NOTIFY_COUNT;i++)if(!strcmp(v->items[i].id,"public-long-update-0141")){bool complete=false;muse_notifications_detail(i,text,8193,&complete);printf("@updates_detail {\"complete\":%s,\"bytes\":%u,\"tail_present\":%s}\n",complete?"true":"false",(unsigned)strlen(text),strstr(text,"The final sentence is present.")?"true":"false");fflush(stdout);}}
+        free(v);free(text);return true;
+    }
+    if(!strcmp(line,"updates.long_test")){
+        char *text=heap_caps_calloc(1,8193,MUSE_BIG_CAPS);
+        if(text){while(strlen(text)<7900)strlcat(text,"The blue lantern lights a quiet path beside the river. ",8193);strlcat(text,"The final sentence is present.",8193);muse_notifications_push("public-long-update-0141",text,true);free(text);}return true;
+    }
+    if(!strcmp(line,"updates.test")){muse_notifications_push("public-update-fixture-0140","Notification test. The blue lantern is on the table.",true);return true;}
+    if(!strcmp(line,"diagnostics.flush")){muse_diagnostics_flush();return true;}
+    if(!strcmp(line,"diagnostics.test")){muse_diag_record(MUSE_DIAG_TEST,0,-503,12,42);muse_diagnostics_flush();return true;}
     if (!strcmp(line, "voice.status")) {
         muse_module_llm_status_t state;
         muse_module_llm_status(&state);

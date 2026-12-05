@@ -7,6 +7,7 @@
 #include "muse_mem.h"
 #include "muse_state.h"
 #include "muse_conversation.h"
+#include "muse_notifications.h"
 #include "driver/uart.h"
 #include "esp_random.h"
 #include "esp_mac.h"
@@ -35,6 +36,10 @@ EXT_RAM_BSS_ATTR static muse_memory_view_t s_view;
 EXT_RAM_BSS_ATTR static muse_usage_view_t s_usage;
 EXT_RAM_BSS_ATTR static muse_recorder_view_t s_recorder;
 EXT_RAM_BSS_ATTR static muse_sd_view_t s_sd;
+EXT_RAM_BSS_ATTR static muse_local_view_t s_local;
+void muse_memory_local_copy(muse_local_view_t *out){if(!out)return;memset(out,0,sizeof(*out));if(s_mutex){xSemaphoreTake(s_mutex,portMAX_DELAY);*out=s_local;xSemaphoreGive(s_mutex);}}
+bool muse_memory_local_busy(void){if(!s_mutex)return false;xSemaphoreTake(s_mutex,portMAX_DELAY);bool busy=s_local.busy;xSemaphoreGive(s_mutex);return busy;}
+
 static bool s_sd_inflight;
 void muse_memory_sd_copy(muse_sd_view_t *out)
 {
@@ -84,7 +89,7 @@ void muse_memory_init(void)
     s_mutex=xSemaphoreCreateMutexStatic(&storage);
     s_jobs=xQueueCreate(20,sizeof(job_t *));
     s_page=heap_caps_calloc(1,8192,MUSE_BIG_CAPS);
-    s_assembly=heap_caps_calloc(1,8192,MUSE_BIG_CAPS);
+    s_assembly=heap_caps_calloc(1,8193,MUSE_BIG_CAPS);
     s_context=heap_caps_calloc(1,4800,MUSE_BIG_CAPS);
     s_recorder.pages=1;strlcpy(s_recorder.state,"idle",16);
     s_usage.refresh_supported=true;
@@ -97,6 +102,12 @@ static bool enqueue(job_t *job)
     if(job){free(job->text);free(job);}
     if(s_mutex)status("Archive busy; message not saved");
     return false;
+}
+bool muse_memory_notification_action(const char *op,const char *key,const char *text){
+ if(!op||!key||strlen(key)!=32||(strcmp(op,"nput")&&strcmp(op,"nget")&&strcmp(op,"nread")&&strcmp(op,"ndel"))|| (text&&strlen(text)>8192))return false;
+ job_t *j=calloc(1,sizeof(*j));if(!j)return false;strlcpy(j->op,op,sizeof(j->op));strcpy(j->chat,key);
+ if(!strcmp(op,"nput")){if(!text||!(j->text=strdup(text))){free(j);return false;}}
+ return enqueue(j);
 }
 void muse_memory_record(bool user,const char *text)
 {
@@ -254,11 +265,22 @@ bool muse_memory_usage_check(void)
     usage_outcome("error","Device is busy. Retry in a moment.");return false;
 }
 bool muse_memory_recorder_action(const char *op,unsigned page,unsigned level){
- if(!s_mutex || !op || (strcmp(op,"recstart")&&strcmp(op,"recstop")&&strcmp(op,"recstatus")&&strcmp(op,"recpage")&&strcmp(op,"recprev")&&strcmp(op,"recnext")))return false;
+ if(!s_mutex || !op || (strcmp(op,"recstart")&&strcmp(op,"recchat")&&strcmp(op,"rectrans")&&strcmp(op,"recpolish")&&strcmp(op,"recpcancel")&&strcmp(op,"recstop")&&strcmp(op,"recstatus")&&strcmp(op,"recpage")&&strcmp(op,"reclive")&&strcmp(op,"recprev")&&strcmp(op,"recnext")))return false;
  job_t *j=calloc(1,sizeof(*j));if(!j)return false;strlcpy(j->op,op,sizeof(j->op));j->page=page;j->offset=level;
- if(!strcmp(op,"recstart")){xSemaphoreTake(s_mutex,portMAX_DELAY);if(s_recorder.active||s_recorder_starting){xSemaphoreGive(s_mutex);free(j);return false;}s_recorder_starting=true;strlcpy(s_recorder.note,"Preparing local recording...",96);xSemaphoreGive(s_mutex);}
+ if((!strcmp(op,"recstart")||!strcmp(op,"recchat")||!strcmp(op,"rectrans"))){xSemaphoreTake(s_mutex,portMAX_DELAY);if(s_recorder.active||s_recorder_starting){xSemaphoreGive(s_mutex);free(j);return false;}s_recorder_starting=true;s_recorder.text[0]=0;s_recorder.seconds=s_recorder.lines=s_recorder.page=0;s_recorder.pages=1;strlcpy(s_recorder.state,"starting",16);strlcpy(s_recorder.note,"Preparing local recording...",96);xSemaphoreGive(s_mutex);}
  if(!strcmp(op,"recprev")||!strcmp(op,"recnext")){xSemaphoreTake(s_mutex,portMAX_DELAY);s_recorder.text[0]=0;xSemaphoreGive(s_mutex);}
- bool ok=enqueue(j);if(!ok && !strcmp(op,"recstart")){xSemaphoreTake(s_mutex,portMAX_DELAY);s_recorder_starting=false;xSemaphoreGive(s_mutex);}return ok;
+ bool ok=enqueue(j);if(!ok && (!strcmp(op,"recstart")||!strcmp(op,"recchat")||!strcmp(op,"rectrans"))){xSemaphoreTake(s_mutex,portMAX_DELAY);s_recorder_starting=false;xSemaphoreGive(s_mutex);}return ok;
+}
+bool muse_memory_local_action(const char *op,const char *text,const char *recording,unsigned page){
+ if(!s_mutex||!op||(strcmp(op,"loask")&&strcmp(op,"loaskrec")&&strcmp(op,"lostatus")&&strcmp(op,"lopage")&&strcmp(op,"lonew")&&strcmp(op,"loprev")&&strcmp(op,"lonext")&&strcmp(op,"locancel")))return false;
+ if((text&&strlen(text)>1800)||(recording&&strlen(recording)>=33))return false;
+ job_t *j=calloc(1,sizeof(*j));if(!j)return false;strlcpy(j->op,op,sizeof(j->op));j->page=page;
+ if(recording)strlcpy(j->chat,recording,sizeof(j->chat));
+ if(text&&!(j->text=strdup(text))){free(j);return false;}
+ snprintf(j->key,sizeof(j->key),"%08lx%08lx%08lx",(unsigned long)esp_random(),(unsigned long)esp_random(),(unsigned long)esp_random());
+ if(!enqueue(j))return false;
+ if(!strcmp(op,"loask")||!strcmp(op,"loaskrec")){xSemaphoreTake(s_mutex,portMAX_DELAY);s_local.busy=true;strlcpy(s_local.state,"queued",16);strlcpy(s_local.note,"Sending to local AI...",96);s_local.version++;xSemaphoreGive(s_mutex);}
+ return true;
 }
 bool muse_memory_sd_action(const char *action,const char *token,const char *name)
 {
@@ -306,6 +328,14 @@ bool muse_memory_copy(muse_memory_view_t *out,char *text,size_t cap)
 }
 static void finish(bool ok,const char *message)
 {
+    if(s_job && (!strcmp(s_job->op,"nput")||!strcmp(s_job->op,"nget")||!strcmp(s_job->op,"nread")||!strcmp(s_job->op,"ndel"))){
+        if(!strcmp(s_job->op,"nput"))muse_notifications_stored(s_job->chat,ok);
+        if(!strcmp(s_job->op,"nget"))muse_notifications_full(s_job->chat,ok?s_assembly:NULL);
+        message=NULL;
+    }
+    if(s_job && !strncmp(s_job->op,"lo",2) && !ok){
+        xSemaphoreTake(s_mutex,portMAX_DELAY);strlcpy(s_local.note,"Module did not confirm; checking again...",96);s_local.version++;xSemaphoreGive(s_mutex);message=NULL;
+    }
     if(s_job && !strcmp(s_job->op,"sd")){
         xSemaphoreTake(s_mutex,portMAX_DELAY);
         s_sd_inflight=false;
@@ -317,7 +347,7 @@ static void finish(bool ok,const char *message)
     }
     if(s_job && !strncmp(s_job->op,"rec",3)){
         xSemaphoreTake(s_mutex,portMAX_DELAY);
-        if(!strcmp(s_job->op,"recstart")){if(!ok && !s_waiting)s_recorder.active=true;s_recorder_starting=false;}
+        if((!strcmp(s_job->op,"recstart")||!strcmp(s_job->op,"recchat")||!strcmp(s_job->op,"rectrans"))){if(!ok && !s_waiting)s_recorder.active=true;s_recorder_starting=false;}
         if(!ok){strlcpy(s_recorder.note,"Module did not confirm; retry or check its power",96);s_recorder.version++;}
         xSemaphoreGive(s_mutex);message=NULL;
     }
@@ -375,6 +405,7 @@ void muse_memory_tick(const char *session,bool idle)
     cJSON_AddStringToObject(root,"action","memory");cJSON_AddItemToObject(root,"data",d);
     cJSON_AddStringToObject(d,"session",session);cJSON_AddNumberToObject(d,"generation",0);
     cJSON_AddStringToObject(d,"op",s_job->op);
+    if(!strncmp(s_job->op,"lo",2)){cJSON_AddStringToObject(d,"key",s_job->key);if(s_job->text)cJSON_AddStringToObject(d,"query",s_job->text);}
     if(!strcmp(s_job->op,"delete"))cJSON_AddBoolToObject(d,"confirm",true);
     if(!strcmp(s_job->op,"rename"))cJSON_AddStringToObject(d,"token",s_job->title_token);
     if(!strcmp(s_job->op,"sd")){
@@ -384,7 +415,7 @@ void muse_memory_tick(const char *session,bool idle)
     }else if(s_job->chat[0])cJSON_AddStringToObject(d,"chat",s_job->chat);
     cJSON_AddNumberToObject(d,"page",s_job->page);
     cJSON_AddNumberToObject(d,"offset",!strcmp(s_job->op,"list")?s_job->page:s_job->offset);
-    if(!strcmp(s_job->op,"put")){
+    if(!strcmp(s_job->op,"put")||!strcmp(s_job->op,"nput")){
         char part[257];s_sent_bytes=utf8_piece(s_job->text,s_job->offset);
         memcpy(part,s_job->text+s_job->offset,s_sent_bytes);part[s_sent_bytes]=0;
         cJSON_AddStringToObject(d,"key",s_job->key);cJSON_AddStringToObject(d,"role",s_job->user?"user":"assistant");
@@ -452,12 +483,32 @@ bool muse_memory_reply(const cJSON *root,const char *session)
         if(!strcmp(s_job->op,"sd")){finish(false,"Card service unavailable; tap Refresh");return true;}
         s_request[0]=0;
         if(!strcmp(s_job->op,"put") && s_job->offset && !s_job->restarted){s_job->offset=0;s_job->restarted=true;s_waiting=false;return true;}
+        if(!strcmp(s_job->op,"nput")&&s_job->offset&&!s_job->restarted){s_job->offset=0;s_job->restarted=true;s_waiting=false;return true;}
         finish(false,"Archive could not finish; try again");return true;
     }
     const cJSON *r=cJSON_GetObjectItemCaseSensitive(d,"result");
     if(!cJSON_IsObject(r))return true;
     s_waiting=false;s_request[0]=0;s_job->retries=0;
+    if(!strcmp(s_job->op,"nput")||!strcmp(s_job->op,"nget")||!strcmp(s_job->op,"nread")||!strcmp(s_job->op,"ndel")){
+        const char *key=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(r,"notification"));
+        if(!key||strcmp(key,s_job->chat)){finish(false,NULL);return true;}
+        if(!strcmp(s_job->op,"nput")){s_job->offset+=s_sent_bytes;if(s_job->text[s_job->offset])return true;finish(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r,"stored")),NULL);return true;}
+        if(!strcmp(s_job->op,"nget")){
+            const char *part=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(r,"text"));
+            const cJSON *next=cJSON_GetObjectItemCaseSensitive(r,"next"),*more=cJSON_GetObjectItemCaseSensitive(r,"more");
+            if(!part||strlen(part)>600||s_assembled+strlen(part)>8192||!integer(next,s_job->offset,s_job->offset+600)||next->valueint!=(int)(s_job->offset+strlen(part))||!cJSON_IsBool(more)||(cJSON_IsTrue(more)&&!part[0])){finish(false,NULL);return true;}
+            strcpy(s_assembly+s_assembled,part);s_assembled+=strlen(part);s_job->offset=next->valueint;if(cJSON_IsTrue(more))return true;
+        }finish(true,NULL);return true;
+    }
     if(!strcmp(s_job->op,"sd")){finish(sd_reply(r),NULL);return true;}
+    if(!strncmp(s_job->op,"lo",2)){
+        const cJSON *v=cJSON_GetObjectItemCaseSensitive(r,"local");
+        const char *state=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(v,"state")),*text=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(v,"text")),*answer=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(v,"answer"));
+        const cJSON *page=cJSON_GetObjectItemCaseSensitive(v,"page"),*pages=cJSON_GetObjectItemCaseSensitive(v,"pages");
+        bool valid=cJSON_IsObject(v)&&state&&strlen(state)<16&&text&&strlen(text)<1025&&answer&&strlen(answer)<2049&&integer(page,0,1000000)&&integer(pages,1,1000000)&&page->valueint<pages->valueint&&cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(v,"busy"));
+        if(valid){xSemaphoreTake(s_mutex,portMAX_DELAY);s_local.supported=true;s_local.story=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v,"story"));s_local.busy=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v,"busy"));s_local.older=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v,"older"));s_local.newer=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(v,"newer"));s_local.page=page->valueint;s_local.pages=pages->valueint;strlcpy(s_local.state,state,16);strlcpy(s_local.text,text,1025);strlcpy(s_local.answer,answer,2049);sd_text(v,"note",s_local.note,sizeof(s_local.note));sd_text(v,"id",s_local.id,sizeof(s_local.id));sd_text(v,"key",s_local.key,sizeof(s_local.key));sd_text(v,"title",s_local.title,sizeof(s_local.title));s_local.version++;xSemaphoreGive(s_mutex);}
+        finish(valid,NULL);return true;
+    }
     bool rec_valid=false;
     const cJSON *rec=cJSON_GetObjectItemCaseSensitive(r,"recorder");
     if(cJSON_IsObject(rec)){
@@ -465,7 +516,7 @@ bool muse_memory_reply(const cJSON *root,const char *session)
         const cJSON *seconds=cJSON_GetObjectItemCaseSensitive(rec,"seconds"),*lines=cJSON_GetObjectItemCaseSensitive(rec,"lines"),*mb=cJSON_GetObjectItemCaseSensitive(rec,"audio_mb"),*page=cJSON_GetObjectItemCaseSensitive(rec,"page"),*pages=cJSON_GetObjectItemCaseSensitive(rec,"pages");
         bool safe=cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(rec,"active"))&&cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(rec,"supported"))&&cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(rec,"audio"))&&state&&strlen(state)<16&&note&&strlen(note)<96&&identity&&strlen(identity)<33&&text&&strlen(text)<1025&&integer(seconds,0,1000000000)&&integer(lines,0,1000000000)&&integer(mb,0,65535)&&integer(page,0,1000000)&&integer(pages,1,1000000)&&page->valueint<pages->valueint;
         if(safe){for(const char *p=state;*p;p++)if(*p<32||*p>126)safe=false;for(const char *p=note;*p;p++)if(*p<32||*p>126)safe=false;for(const char *p=identity;*p;p++)if(*p<32||*p>126)safe=false;}
-        if(safe){rec_valid=true;xSemaphoreTake(s_mutex,portMAX_DELAY);s_recorder.supported=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"supported"));s_recorder.active=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"active"));s_recorder.audio=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"audio"));s_recorder.older=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"older"));s_recorder.newer=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"newer"));s_recorder.seconds=seconds->valueint;s_recorder.lines=lines->valueint;s_recorder.audio_mb=mb->valueint;s_recorder.page=page->valueint;s_recorder.pages=pages->valueint;strlcpy(s_recorder.state,state,16);strlcpy(s_recorder.note,note,96);strlcpy(s_recorder.id,identity,33);if(!strncmp(s_job->op,"rec",3)&&strcmp(s_job->op,"recstatus"))strlcpy(s_recorder.text,text,1025);s_recorder.version++;xSemaphoreGive(s_mutex);}
+        if(safe){rec_valid=true;xSemaphoreTake(s_mutex,portMAX_DELAY);s_recorder.supported=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"supported"));s_recorder.active=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"active"));s_recorder.audio=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"audio"));s_recorder.older=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"older"));s_recorder.newer=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"newer"));s_recorder.seconds=seconds->valueint;s_recorder.lines=lines->valueint;s_recorder.audio_mb=mb->valueint;strlcpy(s_recorder.state,state,16);strlcpy(s_recorder.note,note,96);strlcpy(s_recorder.id,identity,33);sd_text(rec,"purpose",s_recorder.purpose,sizeof(s_recorder.purpose));sd_text(rec,"polish_state",s_recorder.polish_state,sizeof(s_recorder.polish_state));s_recorder.polishing=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"polishing"));s_recorder.has_polished=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"has_polished"));const cJSON *pd=cJSON_GetObjectItemCaseSensitive(rec,"polish_done"),*pt=cJSON_GetObjectItemCaseSensitive(rec,"polish_total"),*pr=cJSON_GetObjectItemCaseSensitive(rec,"polish_rejected");s_recorder.polish_done=integer(pd,0,10000)?pd->valueint:0;s_recorder.polish_total=integer(pt,0,10000)?pt->valueint:0;s_recorder.polish_rejected=integer(pr,0,10000)?pr->valueint:0;sd_text(rec,"language",s_recorder.language,sizeof(s_recorder.language));s_recorder.capture_live=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"capture_live"));s_recorder.decoding=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rec,"decoding"));const cJSON *queued=cJSON_GetObjectItemCaseSensitive(rec,"queued");s_recorder.queued=integer(queued,0,100)?queued->valueint:0;if(!strcmp(s_job->op,"recpage")||!strcmp(s_job->op,"reclive")||!strcmp(s_job->op,"recprev")||!strcmp(s_job->op,"recnext")){sd_text(rec,"copy_kind",s_recorder.copy_kind,sizeof(s_recorder.copy_kind));s_recorder.page=page->valueint;s_recorder.pages=pages->valueint;strlcpy(s_recorder.text,text,1025);s_recorder.page_version++;}s_recorder.version++;xSemaphoreGive(s_mutex);}
     }
     if(!strncmp(s_job->op,"rec",3)){finish(rec_valid,NULL);return true;}
     const cJSON *u=cJSON_GetObjectItemCaseSensitive(r,"usage");

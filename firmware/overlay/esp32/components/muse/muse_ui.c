@@ -49,12 +49,15 @@
 #if CONFIG_MUSE_MODULE_LLM
 #include "muse_conversation.h"
 #include "muse_memory.h"
+#include "muse_notifications.h"
 #include "muse_rich_text.h"
 #include "muse_reader_layout.h"
 #include "src/misc/lv_text_private.h"
 #include "muse_module_llm.h"
 #include "muse_startup.h"
 #include "muse_native_voice.h"
+#include "muse_story.h"
+#include "muse_live.h"
 #include "muse_wait_estimate.h"
 #include "muse_storyteller_version.h"
 #define HAS_MODULE_AUDIO true
@@ -97,7 +100,7 @@ static const char *TAG = "muse_ui";
 
 /* Text on 128 px screens, as in the button menu (muse_menu.c). */
 #if LV_FONT_MONTSERRAT_12
-#define FONT_COMPACT (&lv_font_montserrat_12)
+#define FONT_COMPACT (&lv_font_montserrat_14)
 #else
 #define FONT_COMPACT (&lv_font_montserrat_14)
 #endif
@@ -140,6 +143,72 @@ static lv_obj_t *s_pair_code;
 static lv_obj_t *s_pair_title;
 static lv_obj_t *s_pair_hint;
 static lv_obj_t *s_canvas;
+#if CONFIG_MUSE_MODULE_LLM
+static lv_obj_t *s_story_image,*s_story_caption,*s_local_story_image,*s_local_story_caption;
+static char s_story_current_title[96];
+static lv_image_dsc_t s_story_dsc;
+static uint16_t *s_story_pixels;
+static uint32_t s_story_generation;
+static bool s_conversation_dismissed;
+static void story_reader_layout(bool active);
+static void story_image_deleted(lv_event_t *e){if(s_local_story_image==lv_event_get_target(e)){s_local_story_image=NULL;s_local_story_caption=NULL;}}
+void muse_ui_story_bind(void *image){
+ s_local_story_image=image;
+ lv_obj_add_event_cb(image,story_image_deleted,LV_EVENT_DELETE,NULL);
+ if(s_story_pixels)lv_image_set_src(image,&s_story_dsc);
+ lv_obj_set_flag(image,LV_OBJ_FLAG_HIDDEN,!s_story_pixels);
+ s_local_story_caption=lv_label_create(image);lv_obj_set_pos(s_local_story_caption,6,7);lv_obj_set_width(s_local_story_caption,268);
+ lv_obj_set_style_text_font(s_local_story_caption,&lv_font_montserrat_14,0);lv_obj_set_style_text_color(s_local_story_caption,lv_color_hex(0xf0edff),0);
+ lv_obj_set_style_bg_color(s_local_story_caption,lv_color_hex(0x171230),0);lv_obj_set_style_bg_opa(s_local_story_caption,LV_OPA_80,0);
+ lv_obj_set_style_radius(s_local_story_caption,5,0);lv_obj_set_style_pad_all(s_local_story_caption,4,0);
+ lv_label_set_long_mode(s_local_story_caption,LV_LABEL_LONG_MODE_WRAP);lv_label_set_text(s_local_story_caption,s_story_current_title);
+}
+void muse_ui_story_local_next(void){muse_story_next();if(s_local_story_image)lv_obj_scroll_to_view(s_local_story_image,LV_ANIM_OFF);}
+static void story_next(lv_event_t *e){(void)e;muse_story_next();}
+static void story_sync(void){
+ static bool live_hidden;
+ if(muse_live_active()){
+  if(s_story_image)lv_obj_add_flag(s_story_image,LV_OBJ_FLAG_HIDDEN);
+  if(s_story_caption)lv_obj_add_flag(s_story_caption,LV_OBJ_FLAG_HIDDEN);
+  if(s_canvas)lv_obj_remove_flag(s_canvas,LV_OBJ_FLAG_HIDDEN);
+  live_hidden=true;return;
+ }
+ if(live_hidden){
+  if(s_story_image)lv_obj_set_flag(s_story_image,LV_OBJ_FLAG_HIDDEN,!s_story_pixels);
+  if(s_story_caption)lv_obj_set_flag(s_story_caption,LV_OBJ_FLAG_HIDDEN,!s_story_pixels);
+  if(s_canvas)lv_obj_set_flag(s_canvas,LV_OBJ_FLAG_HIDDEN,s_story_pixels!=NULL);
+  live_hidden=false;
+ }
+ muse_story_frame frame;
+ if(!muse_story_take_frame(&frame))return;
+ if(frame.generation<s_story_generation){free(frame.pixels);return;}
+ s_story_generation=frame.generation;
+ bool first=!s_story_pixels&&frame.pixels;
+ /* Detach every consumer before releasing the previous pixels. */
+ if(s_story_image)lv_image_set_src(s_story_image,NULL);
+ if(s_local_story_image)lv_image_set_src(s_local_story_image,NULL);
+ lv_image_cache_drop(&s_story_dsc);
+ free(s_story_pixels);s_story_pixels=frame.pixels;
+ strlcpy(s_story_current_title,frame.title,sizeof(s_story_current_title));
+ memset(&s_story_dsc,0,sizeof(s_story_dsc));
+ s_story_dsc.header.magic=LV_IMAGE_HEADER_MAGIC;s_story_dsc.header.cf=LV_COLOR_FORMAT_RGB565;
+ s_story_dsc.header.w=MUSE_STORY_WIDTH;s_story_dsc.header.h=MUSE_STORY_HEIGHT;s_story_dsc.header.stride=MUSE_STORY_WIDTH*2;
+ s_story_dsc.data_size=MUSE_STORY_WIDTH*MUSE_STORY_HEIGHT*2;s_story_dsc.data=(const uint8_t *)s_story_pixels;
+ if(s_story_image){
+  if(s_story_pixels)lv_image_set_src(s_story_image,&s_story_dsc);
+  lv_obj_set_flag(s_story_image,LV_OBJ_FLAG_HIDDEN,!s_story_pixels);
+ }
+ if(s_local_story_image){if(s_story_pixels)lv_image_set_src(s_local_story_image,&s_story_dsc);lv_obj_set_flag(s_local_story_image,LV_OBJ_FLAG_HIDDEN,!s_story_pixels);}
+ if(s_local_story_caption){char caption[140];snprintf(caption,sizeof(caption),"%s\nLocal illustration / %u of %u",frame.title,frame.scene+1,frame.count);lv_label_set_text(s_local_story_caption,caption);}
+ if(s_story_caption){
+  char caption[160];snprintf(caption,sizeof(caption),"%s\n%s / %u of %u",frame.title,frame.native?"Muse art":"Local art",frame.scene+1,frame.count);
+  lv_label_set_text(s_story_caption,caption);lv_obj_set_flag(s_story_caption,LV_OBJ_FLAG_HIDDEN,!s_story_pixels);
+ }
+ if(s_canvas)lv_obj_set_flag(s_canvas,LV_OBJ_FLAG_HIDDEN,s_story_pixels!=NULL);
+ if(first)story_reader_layout(true);
+ else if(!s_story_pixels)story_reader_layout(false);
+}
+#endif
 static lv_obj_t *s_mic_icon;
 static lv_obj_t *s_ptt_hint, *s_spk_hint, *s_pwr_hint;
 #if LV_USE_SNAPSHOT
@@ -996,6 +1065,11 @@ static uint32_t s_conversation_version;
 static bool s_transport_visible;
 static unsigned s_conversation_size_mode = 1; /* 0 two lines, 1 card, 2 full */
 static bool s_conversation_follow = true, s_conversation_scrolling;
+static bool s_transcribe_screen,s_transcribe_pending;
+static void transcribe_size(void);
+static void transcribe_tick(void);
+static bool transcribe_playback_tick(void);
+static void transcribe_action(int action);
 static uint32_t s_conversation_latest_char, s_conversation_word_seen = UINT32_MAX;
 static int s_conversation_follow_mode = -1;
 static bool s_conversation_preview;
@@ -1175,8 +1249,11 @@ static void conversation_latest(void)
     s_conversation_scrolling = false;
 }
 
+#include "muse_reader_visibility_ui.inc"
+
 static void conversation_size(void)
 {
+    if(s_transcribe_screen){transcribe_size();return;}
     lv_point_t anchor_point = {.x = 0, .y = lv_obj_get_scroll_y(s_conversation_body)};
     uint32_t anchor = reader_letter_on(&anchor_point);
     s_reader_decor_dirty=true;s_reader_layout_dirty=true;s_reader_layout_valid=false;
@@ -1196,9 +1273,7 @@ static void conversation_size(void)
         else lv_obj_add_flag(s_archive_footer,LV_OBJ_FLAG_HIDDEN);
     }
     lv_obj_set_width(s_conversation_label, w - 28);
-    lv_obj_set_width(s_conversation_header, w - 142);
-    lv_obj_set_x(s_conversation_follow_button, w - 142);
-    lv_obj_set_x(s_conversation_latest_button, w - 66);
+    conversation_header_layout(conversation_can_dismiss());
     lv_obj_set_style_bg_opa(s_conversation, mode == 2 ? LV_OPA_90 : LV_OPA_80, 0);
     lv_label_set_text(s_conversation_title, mode == 2 ? "Conversation / Max" : mode == 1 ? "Conversation / Card" : "Conversation / 2");
     lv_obj_update_layout(s_conversation_body);
@@ -1257,6 +1332,8 @@ static void library_test_tick(void)
 #include "muse_status_model.h"
 static lv_obj_t *s_status_header,*s_status_battery,*s_status_fill,*s_status_text,*s_status_fill_text,*s_status_charge,*s_status_bars[4],*s_status_quota,*s_status_quota_text,*s_status_dialog,*s_status_wifi_percent,*s_status_volume_icon,*s_status_volume_text;
 static lv_obj_t *s_pause_button,*s_pause_label,*s_settings_shortcut,*s_stop_button,*s_restart_button;
+static lv_obj_t *s_updates_button;
+static lv_obj_t *s_live_button,*s_live_end_button,*s_live_interrupt_button;
 static lv_obj_t *s_retry_button,*s_retry_label,*s_cancel_wait_button;
 static int s_preview_volume=-1;
 static uint32_t s_touch_presses;
@@ -1264,15 +1341,15 @@ void muse_ui_preview_volume(int pct){s_preview_volume=pct>=0 && pct<=100?pct:-1;
 #if LV_USE_SNAPSHOT
 static volatile int s_playback_test_action=-1;
 static int s_playback_test_volume=-1;
-void muse_ui_bench_playback(int action){if(action>=0 && action<=35)s_playback_test_action=action;}
+void muse_ui_bench_playback(int action){if(action>=0 && action<=86)s_playback_test_action=action;}
 #endif
 static void playback_pause_clicked(lv_event_t *e){
     (void)e;muse_state_poke();muse_module_llm_status_t st;muse_module_llm_status(&st);
     /* Ignore repeated taps until the audio owner acknowledges the transition. */
     if((st.state==MUSE_MODULE_LLM_SPEAKING||st.state==MUSE_MODULE_LLM_PREPARING) && st.pause_requested==st.paused)muse_module_llm_toggle_pause();
 }
-static void playback_stop_clicked(lv_event_t *e){(void)e;muse_state_poke();muse_chat_playback_control(false);}
-static void playback_restart_clicked(lv_event_t *e){(void)e;muse_state_poke();muse_chat_playback_control(true);}
+static void playback_stop_clicked(lv_event_t *e){(void)e;muse_state_poke();if(s_transcribe_screen){transcribe_action(7);return;}if(muse_notifications_speaking())muse_notifications_stop();else muse_chat_playback_control(false);}
+static void playback_restart_clicked(lv_event_t *e){(void)e;muse_state_poke();if(s_transcribe_screen){transcribe_action(8);return;}muse_chat_playback_control(true);}
 static void connection_retry_clicked(lv_event_t *e){(void)e;muse_state_poke();muse_chat_retry_now();}
 static void connection_cancel_clicked(lv_event_t *e){(void)e;muse_state_poke();muse_chat_cancel_wait();}
 static lv_obj_t *transport_button(int x,int width,const char *text,lv_event_cb_t callback,bool primary){
@@ -1288,6 +1365,17 @@ static lv_obj_t *transport_button(int x,int width,const char *text,lv_event_cb_t
     lv_obj_set_ext_click_area(b,1);lv_obj_remove_flag(b,LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(b,callback,LV_EVENT_CLICKED,NULL);lv_obj_add_flag(b,LV_OBJ_FLAG_HIDDEN);return b;
 }
+void muse_ui_start_live(void){
+    muse_notifications_stop();
+    muse_state_poke();s_archive_visible=false;s_conversation_preview=false;
+    library_close();for(unsigned i=0;i<5;i++){lv_obj_add_flag(s_archive_rows[i],LV_OBJ_FLAG_HIDDEN);lv_obj_add_flag(s_archive_more[i],LV_OBJ_FLAG_HIDDEN);}
+    lv_obj_remove_flag(s_conversation_label,LV_OBJ_FLAG_HIDDEN);if(s_reader_spacer)lv_obj_remove_flag(s_reader_spacer,LV_OBJ_FLAG_HIDDEN);
+    s_conversation_size_mode=1;s_conversation_follow=true;s_conversation_version=UINT32_MAX;
+    conversation_size();muse_ui_show_face();muse_live_start();
+}
+static void live_start_clicked(lv_event_t *e){(void)e;muse_ui_start_live();}
+static void live_end_clicked(lv_event_t *e){(void)e;muse_live_end();}
+static void live_interrupt_clicked(lv_event_t *e){(void)e;muse_live_action();}
 static void playback_sound_clicked(lv_event_t *e)
 {
     (void)e;
@@ -1300,6 +1388,7 @@ static void playback_sound_clicked(lv_event_t *e)
     if(s_tv)lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);
     muse_settings_ui_open_sound();
 }
+static void updates_clicked(lv_event_t *e){(void)e;muse_state_poke();if(s_tv)lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);muse_settings_ui_open_updates();}
 static void playback_settings_clicked(lv_event_t *e){(void)e;muse_state_poke();if(s_tv)lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);muse_settings_ui_open_home();}
 static void status_popup(lv_event_t *e);
 static void usage_check_clicked(lv_event_t *e);
@@ -1313,6 +1402,15 @@ static void playback_button_build(void)
     s_stop_button=transport_button(x,width,LV_SYMBOL_STOP " Stop",playback_stop_clicked,false);
     s_pause_button=transport_button(x+width+gap,width,LV_SYMBOL_PAUSE " Pause",playback_pause_clicked,true);s_pause_label=lv_obj_get_child(s_pause_button,0);
     s_restart_button=transport_button(x+2*(width+gap),width,LV_SYMBOL_REFRESH " Restart",playback_restart_clicked,false);
+    s_updates_button=transport_button(8,94,LV_SYMBOL_BELL " Updates",updates_clicked,false);
+    s_live_button=transport_button((s_w-118)/2,118,LV_SYMBOL_CALL " Live chat",live_start_clicked,true);
+    s_live_end_button=transport_button((s_w-264)/2,126,LV_SYMBOL_STOP " End call",live_end_clicked,false);
+    s_live_interrupt_button=transport_button((s_w-264)/2+138,126,"Send turn",live_interrupt_clicked,true);
+    /* Live controls belong to home, so tile navigation cannot carry them
+     * over Settings, Weather, Recorder or the offline workspace. */
+    lv_obj_t *home=s_face?s_face:lv_screen_active();
+    lv_obj_set_parent(s_live_button,home);lv_obj_set_parent(s_live_end_button,home);lv_obj_set_parent(s_live_interrupt_button,home);
+    lv_obj_set_height(s_live_button,26);lv_obj_set_y(s_live_button,s_h-29);lv_obj_set_ext_click_area(s_live_button,3);
     const int retry_width=(s_w-28)/2;
     s_cancel_wait_button=transport_button(8,retry_width,LV_SYMBOL_CLOSE " Cancel",connection_cancel_clicked,false);
     s_retry_button=transport_button(20+retry_width,retry_width,LV_SYMBOL_REFRESH " Retry now",connection_retry_clicked,true);
@@ -1326,12 +1424,13 @@ static void playback_button_tick(void)
 {
     muse_module_llm_set_playback_volume(muse_settings_speaker_on()?(s_preview_volume>=0?s_preview_volume:muse_settings_volume()):0);
     if(!s_pause_button)return;
+    if(transcribe_playback_tick())return;
     muse_module_llm_status_t st;muse_module_llm_status(&st);
     bool active=muse_chat_playback_active() || st.state==MUSE_MODULE_LLM_PREPARING || st.state==MUSE_MODULE_LLM_SPEAKING || st.state==MUSE_MODULE_LLM_CANCELLING;
     muse_chat_retry_status_t retry;muse_chat_retry_status(&retry);
     bool retry_controls=retry.active && !active;
-    bool visible=!muse_state_asleep() && !muse_memory_recorder_active() && !retry_controls && (active || (muse_chat_playback_can_restart()&&st.state==MUSE_MODULE_LLM_READY));
-    bool retry_visible=retry_controls && !muse_state_asleep() && !muse_memory_recorder_active();
+    bool visible=!muse_settings_ui_offline_active() && !muse_state_asleep() && !muse_memory_recorder_active() && !retry_controls && (active || (muse_chat_playback_can_restart()&&st.state==MUSE_MODULE_LLM_READY));
+    bool retry_visible=retry_controls && !muse_settings_ui_offline_active() && !muse_state_asleep() && !muse_memory_recorder_active();
     lv_obj_set_flag(s_retry_button,LV_OBJ_FLAG_HIDDEN,!retry_visible);
     lv_obj_set_flag(s_cancel_wait_button,LV_OBJ_FLAG_HIDDEN,!retry_visible);
     lv_obj_set_state(s_retry_button,LV_STATE_DISABLED,retry.connecting||retry.cancelling);
@@ -1340,7 +1439,33 @@ static void playback_button_tick(void)
     if(strcmp(retry_label,lv_label_get_text(s_retry_label)))lv_label_set_text(s_retry_label,retry_label);
     lv_obj_set_flag(s_pause_button,LV_OBJ_FLAG_HIDDEN,!visible);lv_obj_set_flag(s_stop_button,LV_OBJ_FLAG_HIDDEN,!visible);lv_obj_set_flag(s_restart_button,LV_OBJ_FLAG_HIDDEN,!visible);
     bool in_settings=s_tv && lv_tileview_get_tile_active(s_tv)==s_settings;
-    bool any_transport=visible||retry_visible;
+    bool live=muse_live_active();
+    if(s_archive_footer)for(unsigned i=0;i<lv_obj_get_child_count(s_archive_footer);i++)lv_obj_set_state(lv_obj_get_child(s_archive_footer,i),LV_STATE_DISABLED,live);
+    bool home=(!s_tv||lv_tileview_get_tile_active(s_tv)==s_face)&&!s_archive_visible&&!s_library_dialog&&!s_status_dialog&&!muse_menu_is_open()&&!muse_startup_visible();
+    bool live_entry=home&&!live&&!active&&!retry_visible&&!muse_settings_ui_offline_active()&&!muse_state_asleep()&&!muse_memory_recorder_active();
+    bool replay=live_entry&&muse_chat_playback_can_restart()&&st.state==MUSE_MODULE_LLM_READY;
+    lv_obj_set_flag(s_live_button,LV_OBJ_FLAG_HIDDEN,!live_entry);
+    lv_obj_set_size(s_live_button,replay?96:118,26);lv_obj_set_x(s_live_button,replay?(s_w-96)/2:(s_w-248)/2+130);
+    lv_obj_set_flag(s_updates_button,LV_OBJ_FLAG_HIDDEN,!live_entry);
+    lv_obj_set_size(s_updates_button,replay?94:118,26);lv_obj_set_x(s_updates_button,replay?8:(s_w-248)/2);
+    unsigned unread=muse_notifications_unread();
+    char badge[40];if(unread)snprintf(badge,sizeof(badge),LV_SYMBOL_BELL " %u new",unread);else strcpy(badge,LV_SYMBOL_BELL " Updates");
+    lv_obj_t *updates_label=lv_obj_get_child(s_updates_button,0);if(strcmp(lv_label_get_text(updates_label),badge))lv_label_set_text(updates_label,badge);
+    lv_obj_set_state(s_live_button,LV_STATE_DISABLED,!muse_live_can_start());
+    lv_obj_set_flag(s_live_end_button,LV_OBJ_FLAG_HIDDEN,!live||!home||muse_state_asleep());
+    lv_obj_set_flag(s_live_interrupt_button,LV_OBJ_FLAG_HIDDEN,!live||!home||muse_state_asleep());
+    muse_live_status_t live_status;muse_live_status(&live_status);
+    lv_obj_set_state(s_live_interrupt_button,LV_STATE_DISABLED,!live_status.ready);
+    lv_obj_t *live_label=lv_obj_get_child(s_live_interrupt_button,0);
+    const char *live_action=live_status.listening?LV_SYMBOL_OK " Send turn":live_status.playing?"Interrupt":LV_SYMBOL_AUDIO " Speak";
+    if(strcmp(lv_label_get_text(live_label),live_action))lv_label_set_text(live_label,live_action);
+    lv_obj_t *entry_label=lv_obj_get_child(s_live_button,0);
+    const char *entry_text=live_status.error?LV_SYMBOL_REFRESH " Retry live":LV_SYMBOL_CALL " Live chat";
+    if(strcmp(lv_label_get_text(entry_label),entry_text))lv_label_set_text(entry_label,entry_text);
+    if(live||live_entry){lv_obj_add_flag(s_pause_button,LV_OBJ_FLAG_HIDDEN);lv_obj_add_flag(s_stop_button,LV_OBJ_FLAG_HIDDEN);lv_obj_set_flag(s_restart_button,LV_OBJ_FLAG_HIDDEN,!replay);}
+    const int transport_width=(s_w-40)/3,transport_x=(s_w-(3*transport_width+24))/2;
+    lv_obj_set_x(s_restart_button,replay?s_w-106:transport_x+2*(transport_width+12));lv_obj_set_width(s_restart_button,replay?98:transport_width);
+    bool any_transport=(!live&&(visible||retry_visible))||live_entry||(live&&home);
     if(any_transport!=s_transport_visible){s_transport_visible=any_transport;if(s_conversation)conversation_size();}
     muse_settings_ui_transport_visible(any_transport&&in_settings);
     lv_obj_set_flag(s_settings_shortcut,LV_OBJ_FLAG_HIDDEN,in_settings || muse_state_asleep());
@@ -1348,13 +1473,17 @@ static void playback_button_tick(void)
     bool enabled=visible && (st.state==MUSE_MODULE_LLM_SPEAKING||st.state==MUSE_MODULE_LLM_PREPARING) && !pending && !muse_chat_playback_busy();
     lv_obj_set_state(s_pause_button,LV_STATE_DISABLED,!enabled);
     lv_obj_set_state(s_stop_button,LV_STATE_DISABLED,!active || st.state==MUSE_MODULE_LLM_CANCELLING || muse_chat_playback_busy());
-    lv_obj_set_state(s_restart_button,LV_STATE_DISABLED,!muse_chat_playback_can_restart() || muse_chat_playback_busy() || !(st.state==MUSE_MODULE_LLM_READY || st.state==MUSE_MODULE_LLM_SPEAKING || st.state==MUSE_MODULE_LLM_PREPARING));
+    lv_obj_set_state(s_restart_button,LV_STATE_DISABLED,muse_notifications_speaking() || !muse_chat_playback_can_restart() || muse_chat_playback_busy() || !(st.state==MUSE_MODULE_LLM_READY || st.state==MUSE_MODULE_LLM_SPEAKING || st.state==MUSE_MODULE_LLM_PREPARING));
     const char *label=st.paused?LV_SYMBOL_PLAY " Resume":LV_SYMBOL_PAUSE " Pause";
     if(strcmp(label,lv_label_get_text(s_pause_label)))lv_label_set_text(s_pause_label,label);
 
 #if LV_USE_SNAPSHOT
     if(s_playback_test_action>=0){
         int action=s_playback_test_action;s_playback_test_action=-1;
+        if(action==85 && !lv_obj_has_flag(s_conversation_close_button,LV_OBJ_FLAG_HIDDEN))lv_obj_send_event(s_conversation_close_button,LV_EVENT_CLICKED,NULL);
+        if(action==86 && !lv_obj_has_flag(s_conversation_restore_button,LV_OBJ_FLAG_HIDDEN))lv_obj_send_event(s_conversation_restore_button,LV_EVENT_CLICKED,NULL);
+        if(action==68)updates_clicked(NULL);
+        if(action==69)muse_notifications_speak(0);
         if(action==28)s_conversation_version=UINT32_MAX;
         if(action==29){if(s_tv)lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);muse_settings_ui_open_commands();}
         if(action==30){if(s_tv)lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);muse_settings_ui_open_startup();}
@@ -1385,11 +1514,33 @@ static void playback_button_tick(void)
         if(action==6 && (st.state==MUSE_MODULE_LLM_SPEAKING || st.state==MUSE_MODULE_LLM_PREPARING)){if(s_playback_test_volume<0)s_playback_test_volume=muse_settings_volume();muse_settings_ui_bench_volume(s_playback_test_volume/2,false);}
         if(action==7 && s_playback_test_volume>=0){muse_settings_ui_bench_volume(s_playback_test_volume,true);s_playback_test_volume=-1;}
         muse_module_llm_status(&st);
+        if(action==70)muse_ui_open_transcribe();
         if(action==34)connection_retry_clicked(NULL);
         if(action==35)connection_cancel_clicked(NULL);
+        if(action==36){if(s_tv)lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);muse_settings_ui_open_muse_wake();}
+        if(action>=37 && action<=40){if(s_tv)lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);muse_settings_ui_bench_text(action-36);}
+        if(action==41)muse_settings_ui_bench_text(0);
+        if(action==42||action==43)muse_settings_ui_bench_wake(action-41);
+        if(action==47||action==48)muse_settings_ui_bench_wake(action-44);
+        muse_settings_ui_bench_wake(0);
+        if(action>=44&&action<=46){if(s_tv)lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);muse_settings_ui_bench_offline(action-43);}
+        if(action>=49&&action<=57){if(s_tv)lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);muse_settings_ui_bench_offline(action-45);}
+        if(action==58)muse_ui_show_story();
+        if(action==59){if(s_tv)lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);muse_settings_ui_open_story();}
+        if(action==60)muse_settings_ui_bench_offline(13);
+        if(action==61){if(s_tv)lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);muse_settings_ui_open_live();}
+        if(action==62&&!lv_obj_has_state(s_live_button,LV_STATE_DISABLED))lv_obj_send_event(s_live_button,LV_EVENT_CLICKED,NULL);
+        if(action==63&&live)lv_obj_send_event(s_live_interrupt_button,LV_EVENT_CLICKED,NULL);
+        if(action==64&&live)lv_obj_send_event(s_live_end_button,LV_EVENT_CLICKED,NULL);
+        if(action==67&&live)muse_live_send_turn();
+        if(action==65){if(s_conversation_follow)lv_obj_send_event(s_conversation_follow_button,LV_EVENT_CLICKED,NULL);s_conversation_scrolling=true;lv_obj_scroll_to_y(s_conversation_body,0,LV_ANIM_OFF);s_conversation_scrolling=false;}
+        if(action==66){if(!s_conversation_follow)lv_obj_send_event(s_conversation_follow_button,LV_EVENT_CLICKED,NULL);conversation_latest();}
+        printf("@live_reader {\"action\":%d,\"entry_width\":%d,\"main\":%s,\"start_visible\":%s,\"end_visible\":%s,\"follow\":%s,\"scroll\":%d,\"can_start\":%s,\"mode\":%d}\n",action,(int)lv_obj_get_width(s_live_button),s_tv&&lv_tileview_get_tile_active(s_tv)!=s_face?"false":"true",lv_obj_has_flag(s_live_button,LV_OBJ_FLAG_HIDDEN)?"false":"true",lv_obj_has_flag(s_live_end_button,LV_OBJ_FLAG_HIDDEN)?"false":"true",s_conversation_follow?"true":"false",(int)lv_obj_get_scroll_y(s_conversation_body),muse_live_can_start()?"true":"false",(int)muse_state_mode(NULL));
+        muse_settings_ui_bench_offline(0);
         muse_chat_retry_status(&retry);
         printf("@connection_retry {\"active\":%s,\"connecting\":%s,\"sent\":%s,\"blocked\":%s,\"cancelling\":%s,\"attempts\":%u,\"seconds\":%u,\"http\":%u,\"visible\":%s}\n",retry.active?"true":"false",retry.connecting?"true":"false",retry.sent?"true":"false",retry.blocked?"true":"false",retry.cancelling?"true":"false",retry.attempts,retry.seconds,retry.http_status,retry_visible?"true":"false");
         printf("@startup {\"enabled\":%s,\"visible\":%s,\"version\":\"%s\"}\n",muse_settings_startup_splash()?"true":"false",muse_startup_visible()?"true":"false",MUSE_STORYTELLER_VERSION);
+        printf("@reader_visibility {\"dismissed\":%s,\"panel_visible\":%s,\"restore_visible\":%s,\"close_visible\":%s,\"story_visible\":%s,\"word_version\":%u,\"follow_enabled\":%s,\"following\":%s,\"highlight\":%s,\"caption_visible\":%s}\n",s_conversation_dismissed?"true":"false",lv_obj_has_flag(s_conversation,LV_OBJ_FLAG_HIDDEN)?"false":"true",lv_obj_has_flag(s_conversation_restore_button,LV_OBJ_FLAG_HIDDEN)?"false":"true",lv_obj_has_flag(s_conversation_close_button,LV_OBJ_FLAG_HIDDEN)?"false":"true",s_story_pixels&&!lv_obj_has_flag(s_story_image,LV_OBJ_FLAG_HIDDEN)?"true":"false",(unsigned)st.word_version,(muse_settings_speech_follow()||s_transcribe_screen)?"true":"false",s_conversation_follow?"true":"false",s_reader_selection_start!=LV_LABEL_TEXT_SELECTION_OFF && s_reader_selection_end>s_reader_selection_start?"true":"false",(!lv_obj_has_flag(s_caption_lbl,LV_OBJ_FLAG_HIDDEN)||(s_reply_lbl&&!lv_obj_has_flag(s_reply_lbl,LV_OBJ_FLAG_HIDDEN)))?"true":"false");
         printf("@loading_ui {\"visible\":%s,\"progress_percent\":%d,\"remaining_percent\":%u,\"seconds\":%u,\"late\":%s}\n",s_loading_visible?"true":"false",s_loading_bar?(int)lv_bar_get_value(s_loading_bar):0,100u-s_loading_view.progress_percent,s_loading_view.seconds,s_loading_view.late?"true":"false");
         printf("@playback_ui {\"speaker\":%s,\"restart_available\":%s,\"transport_busy\":%s,\"brightness\":%d,\"speed\":%d,\"paused\":%s,\"requested\":%s,\"visible\":%s,\"reader_size\":%d,\"settings\":%s,\"subpage\":%s,\"volume\":%d,\"preview_volume\":%d,\"touch_presses\":%lu}\n",muse_settings_speaker_on()?"true":"false",muse_chat_playback_can_restart()?"true":"false",muse_chat_playback_busy()?"true":"false",muse_settings_brightness(),muse_settings_speech_speed(),st.paused?"true":"false",st.pause_requested?"true":"false",visible?"true":"false",s_conversation_size_mode,s_tv && lv_tileview_get_tile_active(s_tv)==s_settings?"true":"false",muse_settings_ui_in_subpage()?"true":"false",muse_settings_volume(),s_preview_volume,(unsigned long)s_touch_presses);fflush(stdout);
         uint32_t model_version=0;unsigned model_count=0;size_t model_bytes=0;muse_conversation_diagnostic(&model_version,&model_count,&model_bytes);
@@ -1597,6 +1748,7 @@ static void conversation_click(lv_event_t *e)
 {
     muse_state_poke();
     int action = (int)(intptr_t)lv_event_get_user_data(e);
+    if(s_transcribe_screen&&action==0){transcribe_action(4);return;}
     if (s_archive_visible && (action == 1 || action == 2)) {
         s_archive_visible=false;
         lv_label_set_text(s_archive_save_label,"Save");
@@ -1606,7 +1758,13 @@ static void conversation_click(lv_event_t *e)
         conversation_size();return;
     }
     if (action == 2) {
-        bool enabled = muse_settings_speech_follow();
+        if(s_transcribe_screen){s_conversation_follow=!s_conversation_follow;s_conversation_follow_mode=-1;s_conversation_word_seen=UINT32_MAX;return;}
+        if(muse_live_active()){
+            s_conversation_follow=!s_conversation_follow;
+            if(s_conversation_follow)conversation_latest();
+            return;
+        }
+        bool enabled = s_transcribe_screen || muse_settings_speech_follow();
         if (!enabled || !s_conversation_follow) {
             if (!enabled) muse_settings_set_speech_follow(true);
             s_conversation_follow = true;
@@ -1637,6 +1795,7 @@ static void conversation_scroll(lv_event_t *e)
 
 static void archive_click(lv_event_t *e)
 {
+    if(muse_live_active())return;
     muse_state_poke();
     int action=(int)(intptr_t)lv_event_get_user_data(e);
     if(action>=30 && action<35){
@@ -1848,6 +2007,7 @@ static void conversation_build(lv_obj_t *face)
     lv_obj_remove_flag(s_loading_bar,LV_OBJ_FLAG_CLICKABLE);
     s_loading_text=make_label(s_loading_panel,&lv_font_montserrat_14,0xf7f0ff);lv_obj_set_pos(s_loading_text,3,3);lv_obj_set_style_text_align(s_loading_text,LV_TEXT_ALIGN_CENTER,0);lv_label_set_long_mode(s_loading_text,LV_LABEL_LONG_MODE_DOTS);
     s_loading_note=make_label(s_loading_panel,&lv_font_unscii_8,0xc5b4dc);lv_obj_set_y(s_loading_note,26);lv_obj_set_style_text_align(s_loading_note,LV_TEXT_ALIGN_CENTER,0);lv_label_set_long_mode(s_loading_note,LV_LABEL_LONG_MODE_DOTS);
+    conversation_visibility_build(face);
     conversation_size();
     lv_obj_update_layout(s_conversation);
     reader_window_refresh();
@@ -1888,6 +2048,8 @@ static void reader_stress_tick(void)
 
 static void conversation_tick(void)
 {
+    static uint32_t live_render_at;
+    if(muse_live_active()){uint32_t now=lv_tick_get();if(now-live_render_at<125)return;live_render_at=now;}
 #if LV_USE_SNAPSHOT
     if(s_reader_stress_cancel){s_reader_stress_cancel=false;s_reader_stress_active=false;}
     if(s_reader_stress_pending && s_conversation){s_reader_stress_pending=false;reader_stress_begin();return;}
@@ -1943,57 +2105,90 @@ static void conversation_tick(void)
         }
     }
 #endif
+    if(s_transcribe_screen)return;
     archive_tick();
     if(s_archive_visible)return;
     size_t latest;
     if (!s_conversation || !muse_conversation_copy(s_conversation_text, MUSE_CONVERSATION_CAP, &s_conversation_version, &latest)) return;
+    if(!muse_live_active()&&!strncmp(s_conversation_text+latest,"Muse:\n",6)){
+        const char *body=s_conversation_text+latest+6;size_t n=strlen(body);if(n>=2&&body[n-1]=='\n'&&body[n-2]=='\n')n-=2;
+        char *copy=heap_caps_malloc(n+1,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if(copy){memcpy(copy,body,n);copy[n]=0;muse_story_text(copy);free(copy);}
+    }
+    if(s_conversation_dismissed)return; /* keep story generation above running */
     s_conversation_preview = false;
     s_conversation_word_seen = UINT32_MAX;
-    conversation_render(s_conversation_text[0] ? s_conversation_text :
+    conversation_render(s_conversation_text[0] ? s_conversation_text :muse_live_active()?
+        "Speak naturally; Muse will take turns.\nTap Send turn to finish your question.":
         "Your conversation appears here.\nDrag to read; tap the title for more room.");
     lv_obj_update_layout(s_conversation_body);
     uint32_t chars = 0;
     if(s_rich_positions)chars=s_rich_positions[latest];
     else for (size_t i = 0; i < latest; i++) if (((unsigned char)s_conversation_text[i] & 0xc0) != 0x80) chars++;
     s_conversation_latest_char = chars;
+    if(muse_live_active()){
+        uint32_t end=0;for(const char *p=s_reader_full_text;*p;p++)if(((unsigned char)*p&0xc0)!=0x80)end++;
+        s_conversation_latest_char=end?end-1:0;
+    }
     lv_point_t pos;
     reader_letter_pos(chars, &pos);
     s_conversation_latest_y = pos.y;
     if (s_conversation_follow) conversation_latest();
 }
 
+static int s_story_previous_reader=-1;
+static void story_reader_layout(bool active){
+ if(active&&!muse_settings_offline_mode()){
+  s_story_previous_reader=(int)s_conversation_size_mode;s_conversation_size_mode=0;conversation_size();
+ }else if(!active&&s_story_previous_reader>=0){
+  if(s_conversation_size_mode==0){s_conversation_size_mode=(unsigned)s_story_previous_reader;conversation_size();}
+  s_story_previous_reader=-1;
+ }
+}
+void muse_ui_show_story(void){s_conversation_size_mode=0;conversation_size();muse_ui_show_face();}
+
 static void conversation_speech_tick(void)
 {
     if((s_indev && lv_indev_get_state(s_indev)==LV_INDEV_STATE_PRESSED) || (s_tv && lv_tileview_get_tile_active(s_tv)!=s_face))return;
     if (!s_conversation) return;
+    if(muse_live_active()){
+        reader_select_start(LV_LABEL_TEXT_SELECTION_OFF);reader_select_end(LV_LABEL_TEXT_SELECTION_OFF);
+        const char *text=s_conversation_follow?"Following":"Follow off";
+        if(strcmp(lv_label_get_text(s_conversation_follow_label),text))lv_label_set_text(s_conversation_follow_label,text);
+        s_conversation_follow_mode=-1;return;
+    }
     if(s_archive_visible){
         if(s_conversation_follow_mode!=3){s_conversation_follow_mode=3;lv_label_set_text(s_conversation_follow_label,"Live");}
         return;
     }
-    bool enabled = muse_settings_speech_follow();
+    bool enabled = s_transcribe_screen || muse_settings_speech_follow();
 #if LV_USE_SNAPSHOT
     enabled=enabled || s_library_narration_test;
 #endif
     int button_mode = !enabled ? 0 : !s_conversation_follow ? 1 : 2;
     if (button_mode != s_conversation_follow_mode) {
         s_conversation_follow_mode = button_mode;
-        lv_label_set_text(s_conversation_follow_label, button_mode == 0 ? "Follow off" : button_mode == 1 ? "Resume" : "Following");
+        lv_label_set_text(s_conversation_follow_label, s_transcribe_screen?(s_conversation_follow?"Following":"Follow off"):button_mode == 0 ? "Follow off" : button_mode == 1 ? "Resume" : "Following");
     }
+    muse_module_llm_status_t st;
+    muse_module_llm_status(&st);
+    if(st.word_active)muse_story_seek(st.word_start);
+    if(s_conversation_dismissed){s_conversation_word_seen=UINT32_MAX;return;}
     if(!reader_layout_ensure()){
         reader_select_start(LV_LABEL_TEXT_SELECTION_OFF);reader_select_end(LV_LABEL_TEXT_SELECTION_OFF);return;
     }
-    if (s_conversation_preview || s_archive_visible) return;
-    muse_module_llm_status_t st;
-    muse_module_llm_status(&st);
+    if ((s_conversation_preview&&!s_transcribe_screen) || s_archive_visible) return;
     if (st.word_version == s_conversation_word_seen) return;
-    if (!enabled || !st.word_active) {
+    bool word_available=st.word_active || (st.paused && st.word_end>st.word_start);
+    if (!enabled || !word_available) {
         reader_select_start(LV_LABEL_TEXT_SELECTION_OFF);
         reader_select_end(LV_LABEL_TEXT_SELECTION_OFF);
         s_conversation_word_seen = st.word_version;
         return;
     }
     size_t start, end;
-    if (!muse_conversation_word_position(s_conversation_version, st.word_start, st.word_end, &start, &end)) {
+    bool mapped=s_transcribe_screen?(start=st.word_start,end=st.word_end,end<=strlen(s_conversation_text)&&start<end):muse_conversation_word_position(s_conversation_version, st.word_start, st.word_end, &start, &end);
+    if (!mapped) {
         reader_select_start(LV_LABEL_TEXT_SELECTION_OFF);
         reader_select_end(LV_LABEL_TEXT_SELECTION_OFF);
         return;
@@ -2019,6 +2214,10 @@ static void conversation_speech_tick(void)
     }
 }
 
+#endif
+
+#if CONFIG_MUSE_MODULE_LLM
+#include "muse_transcribe_ui.inc"
 #endif
 
 static void build_screen(void)
@@ -2105,6 +2304,13 @@ static void build_screen(void)
         /* The canvas's black corners reach the bezel; keep the ring on top. */
         lv_obj_move_foreground(s_ring);
     }
+#if CONFIG_MUSE_MODULE_LLM
+    s_story_image=lv_image_create(face);lv_obj_set_pos(s_story_image,0,42);lv_obj_set_size(s_story_image,320,180);
+    lv_obj_add_flag(s_story_image,LV_OBJ_FLAG_HIDDEN|LV_OBJ_FLAG_CLICKABLE);lv_obj_add_event_cb(s_story_image,story_next,LV_EVENT_CLICKED,NULL);
+    s_story_caption=make_label(face,&lv_font_montserrat_14,0xf0edff);lv_obj_set_pos(s_story_caption,10,57);lv_obj_set_width(s_story_caption,s_w-20);
+    lv_obj_set_style_text_align(s_story_caption,LV_TEXT_ALIGN_CENTER,0);lv_obj_set_style_text_opa(s_story_caption,LV_OPA_COVER,0);
+    lv_obj_add_flag(s_story_caption,LV_OBJ_FLAG_HIDDEN);lv_obj_remove_flag(s_story_caption,LV_OBJ_FLAG_CLICKABLE);
+#endif
     build_button_icons(face);
 
     /* Status line: connectivity icons + power. */
@@ -2900,6 +3106,12 @@ static void update_status(muse_mode_t mode, float now)
         }
     }
     update_power(now);
+#if CONFIG_MUSE_MODULE_LLM
+    if(muse_live_active() || s_conversation_dismissed){
+        lv_obj_add_flag(s_caption_lbl,LV_OBJ_FLAG_HIDDEN);
+        if(s_reply_lbl)lv_obj_add_flag(s_reply_lbl,LV_OBJ_FLAG_HIDDEN);
+    }
+#endif
 }
 
 static volatile bool s_snapshot;
@@ -2961,6 +3173,7 @@ void muse_ui_navigation(int direction){atomic_store(&s_navigation,direction<0?-1
 static void navigation_tick(void){
  int direction=atomic_exchange(&s_navigation,0);if(!direction || !s_tv)return;
 #if CONFIG_MUSE_MODULE_LLM
+ if(s_transcribe_screen){transcribe_action(direction<0?9:10);return;}
  if(s_status_dialog){if(direction<0)status_popup_close(NULL);return;}
  if(s_library_dialog){if(direction<0)library_close();return;}
  if(s_archive_visible && lv_tileview_get_tile_active(s_tv)==s_face){
@@ -2978,6 +3191,7 @@ static void navigation_tick(void){
 static void recorder_tick(void){
 #if CONFIG_MUSE_MODULE_LLM
  static char dark_session[33];static bool was_active;static int64_t poll_at;
+ if(muse_settings_offline_mode()==3){was_active=false;s_recorder_dark=false;return;}
  muse_recorder_view_t rec;muse_memory_recorder_copy(&rec);bool wake=atomic_exchange(&s_recorder_wake,false);
  if(rec.active){
   if(esp_timer_get_time()>poll_at){poll_at=esp_timer_get_time()+1000000;muse_memory_recorder_action("recstatus",0,0);}
@@ -2996,10 +3210,12 @@ static void frame_tick(lv_timer_t *timer)
     recorder_tick();
     navigation_tick();
 #if CONFIG_MUSE_MODULE_LLM
+    transcribe_tick();
     s_reader_phase=42;
     playback_button_tick();
     s_reader_phase=43;
     usage_popup_tick();
+    conversation_visibility_tick();
     bool touching=s_indev && lv_indev_get_state(s_indev)==LV_INDEV_STATE_PRESSED;
     s_reader_phase=1;s_reader_frames++;
     bool reader_visible=!s_tv || lv_tileview_get_tile_active(s_tv)==s_face;
@@ -3007,14 +3223,14 @@ static void frame_tick(lv_timer_t *timer)
 #if LV_USE_SNAPSHOT
     library_test_tick();
 #endif
-    if(!touching && reader_visible && s_conversation_label && s_reader_decor_dirty){
+    if(!touching && reader_visible && !s_conversation_dismissed && s_conversation_label && s_reader_decor_dirty){
         bool ready=reader_layout_ensure();if(ready){s_reader_phase=11;reader_decor_build();lv_obj_invalidate(s_conversation_label);}
     }
     s_reader_phase=2;conversation_speech_tick();
 #if LV_USE_SNAPSHOT
     reader_stress_tick();
 #endif
-    if(!touching && reader_visible)reader_window_refresh();
+    if(!touching && reader_visible && !s_conversation_dismissed)reader_window_refresh();
     s_reader_phase=0;s_reader_frame_at=(uint32_t)(esp_timer_get_time()/1000);
 #endif
 #if LV_USE_SNAPSHOT
@@ -3035,6 +3251,9 @@ static void frame_tick(lv_timer_t *timer)
     }
     (void)timer;
     image_sync();
+#if CONFIG_MUSE_MODULE_LLM
+    story_sync();
+#endif
     float mode_t;
     muse_mode_t mode = muse_state_mode(&mode_t);
     float now = (float)esp_timer_get_time() / 1e6f;
@@ -3042,6 +3261,11 @@ static void frame_tick(lv_timer_t *timer)
     if (mode != s_last_mode) {
         if (mode == MUSE_MODE_LISTENING) {
             image_hide_locked();
+#if CONFIG_MUSE_MODULE_LLM
+            /* A live call owns its page. Revealing the PTT reader here would
+             * navigate away and correctly trigger the call's leave-page hangup. */
+            if (!muse_live_active())
+#endif
             muse_ui_show_face();
         }
         s_last_mode = mode;
@@ -3058,6 +3282,7 @@ static void frame_tick(lv_timer_t *timer)
 #endif
     update_chrome(now);
 #if CONFIG_MUSE_MODULE_LLM
+    if(s_transcribe_screen)return; /* the opaque offline reader owns the screen */
     s_reader_phase=44;
 #endif
     if (muse_menu_tick(now)) {
@@ -3076,7 +3301,7 @@ static void frame_tick(lv_timer_t *timer)
     /* Prioritize touch and scrolling; the restored translucent reader keeps
      * the avatar visible and animated in every reader size. */
 #if CONFIG_MUSE_MODULE_LLM
-    if(touching){
+    if(touching || (s_story_pixels&&!muse_live_active())){
         update_status(mode,now);return;
     }
 #endif
@@ -3150,6 +3375,7 @@ esp_err_t muse_ui_start(void)
 #endif
     if (s_settings) {
         muse_settings_ui_build(s_settings);
+        if(muse_settings_offline_mode())lv_tileview_set_tile(s_tv,s_settings,LV_ANIM_OFF);
     } else {
         muse_menu_build(lv_screen_active(), s_w, s_h);
     }

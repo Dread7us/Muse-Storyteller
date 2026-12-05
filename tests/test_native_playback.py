@@ -136,6 +136,24 @@ class CompleteCache(unittest.TestCase):
   self.mock=patch.dict(sys.modules,{'muse_voice_backend':types.SimpleNamespace(check_cancel=check)})
   self.mock.start()
  def tearDown(self):self.mock.stop();self.store.pool.shutdown(wait=True);self.temp.cleanup()
+ def test_reloaded_cache_cannot_block_on_optional_alignment(self):
+  import time
+  release=threading.Event();started=threading.Event()
+  def slow(item,cancel):
+   started.set();release.wait(6);return []
+  self.store._schedule=slow;player=Player();begin=time.monotonic()
+  try:
+   result=self.store.play(player,self.key,self.text,50,threading.Event(),None)
+   self.assertTrue(started.is_set());self.assertLess(time.monotonic()-begin,4.)
+   self.assertEqual(result['played_pcm_bytes'],len(self.pcm))
+  finally:release.set()
+ def test_partial_acoustic_anchors_survive_optional_timing_timeout(self):
+  from muse_word_timing import WordTiming
+  item=self.store._load(self.key,self.text);words=WordTiming(self.text).words
+  item.timing_anchors={0:0.,len(words)-1:35.}
+  schedule=self.store._fallback_schedule(item,None)
+  self.assertEqual(len(schedule),len(words));self.assertEqual(schedule[-1][0],35.)
+  self.assertEqual([row[1:] for row in schedule],[word[2:4] for word in words])
  def test_alignment_failure_never_truncates_valid_audio(self):
   player=Player();result=self.store.play(player,self.key,self.text,50,threading.Event(),None)
   self.assertEqual(player.parts,[len(self.pcm)]);self.assertTrue(result['complete'])

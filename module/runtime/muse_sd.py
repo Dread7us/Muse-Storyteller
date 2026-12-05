@@ -445,7 +445,7 @@ class SdWorker:
                 if not isinstance(session, dict) or session.get('active') is not False or session.get('state') in ('starting', 'recording', 'saving'):
                     continue
                 for path in sorted(folder.iterdir()):
-                    transcript = path.name in ('transcript.txt', 'reviewed.txt')
+                    transcript = path.name in ('transcript.txt', 'reviewed.txt', 'english.txt', 'polished.txt', 'languages.jsonl', 'polish.json')
                     audio = re.fullmatch(r'audio-[0-9]{6}\.wav\.gz', path.name)
                     if (transcript or (category != 'transcripts' and audio)) and path.is_file() and not path.is_symlink():
                         sources.append((path, Path('Recordings') / folder.name / path.name))

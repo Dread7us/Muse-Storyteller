@@ -3,6 +3,8 @@
 #include "muse_module_llm.h"
 #include "muse_memory.h"
 #include "muse_native_voice.h"
+#include "muse_diagnostics.h"
+#include "muse_live.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "muse_module_llm_protocol.h"
@@ -84,6 +86,20 @@ bool muse_module_llm_send_line(const char *json){
     if(ok)ok=uart_write_bytes(CONFIG_MUSE_MODULE_LLM_UART_NUM,"\n",1)==1;
     xSemaphoreGive(s_tx_mutex);free(owned);return ok;
 }
+bool muse_module_llm_send_live_line(const char *json){
+    if(!s_tx_mutex||!json||strlen(json)>4599)return false;
+    if(xSemaphoreTake(s_tx_mutex,pdMS_TO_TICKS(50))!=pdTRUE)return false;
+    size_t n=strlen(json);bool ok=true;
+    /* Keep all Live packets on the verified small-burst JSON path.
+     * Compact independently decodable audio leaves real-time link headroom. */
+    for(size_t at=0;at<n&&ok;){
+        size_t count=n-at;if(count>128)count=128;
+        ok=uart_write_bytes(CONFIG_MUSE_MODULE_LLM_UART_NUM,json+at,count)==(int)count;at+=count;
+        if(ok){ok=uart_wait_tx_done(CONFIG_MUSE_MODULE_LLM_UART_NUM,pdMS_TO_TICKS(50))==ESP_OK;vTaskDelay(1);}
+    }
+    if(ok)ok=uart_write_bytes(CONFIG_MUSE_MODULE_LLM_UART_NUM,"\n",1)==1;
+    xSemaphoreGive(s_tx_mutex);return ok;
+}
 void muse_module_llm_session(char out[9]){portENTER_CRITICAL(&s_lock);memcpy(out,s_cloud_session,9);portEXIT_CRITICAL(&s_lock);}
 bool muse_module_llm_send_binary(const char *json,const uint8_t *data,size_t length){
     if(!s_tx_mutex||!json||strncmp(json,"{\"RAW\":",7)||strlen(json)>2048||!data||!length||length>8192)return false;
@@ -135,6 +151,18 @@ static void recover_ascii_framing(void){
     uart_wait_tx_done(CONFIG_MUSE_MODULE_LLM_UART_NUM,pdMS_TO_TICKS(1000));
     vTaskDelay(pdMS_TO_TICKS(20));
     xSemaphoreGive(s_tx_mutex);
+}
+bool muse_module_llm_retry_live_line(const char *json){
+    if(!json||strlen(json)>4599)return false;
+    /* Only the explicit live controller calls this, while it owns the link.
+     * Delimit a lost JSON frame; replay is idempotent on the Module. */
+    recover_ascii_framing();return muse_module_llm_send_live_line(json);
+}
+bool muse_module_llm_retry_live_binary(const char *json,const uint8_t *data,size_t length){
+    if(!json||strncmp(json,"{\"RAW\":",7)||strlen(json)>2048||!data||!length||length>8192)return false;
+    /* An interrupted RAW body must be drained before its cached header/body
+     * can be replayed. Its mandatory checks reject the recovery padding. */
+    recover_uart_framing();return muse_module_llm_send_binary(json,data,length);
 }
 
 static uint32_t s_play_generation, s_cancel_generation, s_record_epoch;
@@ -189,9 +217,11 @@ static const char *waiting_detail(runtime_t *r, int64_t now)
 static void set_status(muse_module_llm_state_t state, const char *detail)
 {
     portENTER_CRITICAL(&s_lock);
+    muse_module_llm_state_t previous=s_status.state;
     s_status.state = state;
     strlcpy(s_status.detail, detail, sizeof(s_status.detail));
     portEXIT_CRITICAL(&s_lock);
+    if(previous!=state&&(state==MUSE_MODULE_LLM_READY||state==MUSE_MODULE_LLM_DISCOVERING||state==MUSE_MODULE_LLM_UNAVAILABLE||state==MUSE_MODULE_LLM_ERROR))muse_diag_record(MUSE_DIAG_MODULE,0,state,previous,0);
 }
 
 static void set_playback(muse_module_llm_playback_t state)
@@ -325,7 +355,13 @@ static void on_frame(const char *frame, size_t length, void *context)
 {
     runtime_t *r = context;
     muse_llm_reply_t reply;
-    if (!muse_llm_reply_parse(frame, length, &reply)) return;
+    if (!muse_llm_reply_parse(frame, length, &reply)) {
+        if(muse_live_active()){
+            printf("@live_reject {\"stage\":0,\"bytes\":%u,\"free\":%u,\"largest\":%u}\n",(unsigned)length,(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));fflush(stdout);
+        }
+        return;
+    }
+    if (muse_live_reply(reply.root,r->session)) {muse_llm_reply_free(&reply);return;}
     if (muse_native_voice_reply(reply.root,r->session)) { muse_llm_reply_free(&reply); return; }
     if (muse_memory_reply(reply.root, r->session)) { muse_llm_reply_free(&reply); return; }
     muse_llm_bridge_event_t event;
@@ -627,6 +663,7 @@ static void check_deadline(runtime_t *r, int64_t now)
 {
     if(r->operation==OP_SPEAK && (r->pause_since||r->buffering_since))return;
     if (!r->deadline || now < r->deadline) return;
+    muse_diag_record(MUSE_DIAG_MODULE_TIMEOUT,0,-206,r->operation,(int)((now-r->deadline)/1000));
     if (r->operation == OP_LISTEN) end_listening(r);
     else if (r->operation == OP_HELLO || r->operation == OP_STATUS) {
         bool hello_timeout=r->operation==OP_HELLO;
@@ -693,7 +730,7 @@ static void runtime_task(void *unused)
             }
         }
         muse_native_voice_status_t native;muse_native_voice_status(&native);
-        if (ready && !native.active && r.operation == OP_NONE && now >= r.next_status_at &&
+        if (ready && !native.active && !muse_live_active() && r.operation == OP_NONE && now >= r.next_status_at &&
             uxQueueMessagesWaiting(s_commands) == 0) {
             r.operation = OP_STATUS;
             r.generation = 0;
@@ -718,7 +755,7 @@ static void runtime_task(void *unused)
         // Short acknowledgements must not wait 20 ms for a 512-byte read to
         // fill. Retain the quieter idle wait when no audio work is active.
         int n = uart_read_bytes(CONFIG_MUSE_MODULE_LLM_UART_NUM, bytes, sizeof(bytes),
-                               pdMS_TO_TICKS(native.active || r.operation==OP_SPEAK ? 2 : 20));
+                               pdMS_TO_TICKS(native.active || muse_live_active() || r.operation==OP_SPEAK ? 2 : 20));
         portENTER_CRITICAL(&s_lock);memcpy(s_cloud_session,r.session,9);portEXIT_CRITICAL(&s_lock);
         if(n>0){portENTER_CRITICAL(&s_lock);s_diag_rx+=n;portEXIT_CRITICAL(&s_lock);}
         if (n > 0) muse_llm_framer_feed(&r.framer, bytes, (size_t)n, on_frame, &r);
@@ -726,7 +763,7 @@ static void runtime_task(void *unused)
         check_deadline(&r, now);
         // Native packet ACKs and user controls have priority over periodic
         // meter/status and archive/usage traffic during the finite download.
-        muse_memory_tick(r.session, ready && !native.active && (r.operation == OP_NONE || (r.operation == OP_SPEAK && !r.speaking)) && uxQueueMessagesWaiting(s_commands) == 0);
+        muse_memory_tick(r.session, ready && !native.active && !muse_live_active() && (r.operation == OP_NONE || (r.operation == OP_SPEAK && !r.speaking)) && uxQueueMessagesWaiting(s_commands) == 0);
     }
 }
 

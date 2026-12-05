@@ -10,7 +10,7 @@ class NativeAudioError(RuntimeError):pass
 class Item:
  def __init__(self,root,key,text,session):
   self.key,self.text,self.session=key,text,session;self.folder=root/key;self.folder.mkdir(mode=0o700)
-  self.mp3=self.folder/'voice.mp3';self.pcm=self.folder/'voice.pcm';self.received=0;self.digest=hashlib.sha256();self.done=False;self.error=None
+  self.mp3=self.folder/'voice.mp3';self.pcm=self.folder/'voice.pcm';self.received=0;self.digest=hashlib.sha256();self.done=False;self.error=None;self.timing_anchors={}
   self.file=self.mp3.open('wb');self.decoder=subprocess.Popen([str(HOME/'decode_mp3'),str(self.pcm)],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
  def abort(self):
   self.error='Native audio transfer cancelled'
@@ -249,7 +249,7 @@ class Store:
   signature=hashlib.sha256(item.text.encode()).hexdigest()
   try:
    stored=json.loads(cache.read_text())
-   if item.done and stored.get('version')==2 and stored.get('source')==signature and stored.get('pcm_bytes')==item.size():
+   if item.done and stored.get('version')==3 and stored.get('source')==signature and stored.get('pcm_bytes')==item.size():
     values=stored['words']
     if len(values)==len(spoken.words) and all(0<=t<item.size()/32000 and 0<=a<b<=len(item.text.encode()) for t,a,b in values):return values
   except (OSError,ValueError,TypeError,KeyError):pass
@@ -282,6 +282,7 @@ class Store:
       word=words[index]
       if word[0]<a+hi and word[1]>a+lo:
        anchors.setdefault(index,position+begin);progress.append((index,position+begin))
+    item.timing_anchors=dict(anchors)
     if final_window:break
     if not progress:break
     index,at=max(progress,key=lambda x:x[0])
@@ -294,15 +295,18 @@ class Store:
   wait_for_window(float('inf'))
   size=item.size()
   if size<320 or size%2 or size>32*1024*1024:raise NativeAudioError('Invalid complete decoded audio')
-  # Use true timings only when every word has a stable monotonic anchor. A
-  # collapsed alignment can otherwise make the reader race to the last word.
-  good=len(anchors)==len(words) and all(anchors[i]<=anchors[i+1] for i in range(len(words)-1))
-  if good:schedule=[(anchors[i],w[2],w[3]) for i,w in enumerate(words)]
-  else:
-   pcm=item.pcm.read_bytes();timing=WordTiming(item.text);schedule=timing.phrase(timing.normalized,pcm)
+  # Keep well-spaced acoustic anchors around difficult words and numbers.
+  # Collapsed anchors are filtered; only gaps fall back to estimated timing.
+  from muse_timing_anchors import anchored_schedule
+  schedule,used=anchored_schedule(words,[],anchors,size/32000.)
+  groups=sum(i==0 or words[i][2:4]!=words[i-1][2:4] for i in range(len(words)))
+  good=used==groups and len(anchors)==len(words)
+  if not good:
+   pcm=item.pcm.read_bytes();timing=WordTiming(item.text);baseline=timing.phrase(timing.normalized,pcm)
+   schedule,used=anchored_schedule(words,baseline,anchors,size/32000.)
   check_cancel(cancel)
   try:
-   temporary=cache.with_suffix('.pending');temporary.write_text(json.dumps({'version':2,'source':signature,'pcm_bytes':size,'aligned':good,'words':schedule}));temporary.replace(cache)
+   temporary=cache.with_suffix('.pending');temporary.write_text(json.dumps({'version':3,'source':signature,'pcm_bytes':size,'aligned':good,'anchors_used':used,'words':schedule}));temporary.replace(cache)
   except OSError:print(json.dumps({'phase':'timing_cache_unavailable','audio_preserved':True}),flush=True)
   return schedule
  def _fallback_schedule(self,item,cancel):
@@ -310,8 +314,11 @@ class Store:
   from muse_word_timing import WordTiming
   check_cancel(cancel)
   if not item.done or item.error:raise NativeAudioError('Complete native audio is unavailable')
+  from muse_timing_anchors import anchored_schedule
   pcm=item.pcm.read_bytes();timing=WordTiming(item.text)
-  return timing.phrase(timing.normalized,pcm)
+  baseline=timing.phrase(timing.normalized,pcm)
+  schedule,_=anchored_schedule(timing.words,baseline,getattr(item,'timing_anchors',{}),len(pcm)/32000.)
+  return schedule
  def close(self):
   # Do not strand an analysis worker waiting for the end of an interrupted
   # upload during a service restart. Keep its protected MP3 prefix on disk.
@@ -354,15 +361,19 @@ class Store:
    size=item.size()
    if size<320 or size%2 or size>32*1024*1024:raise NativeAudioError('Invalid complete decoded audio')
    prepared=getattr(item,'timing_future',None)
+   if prepared is None:
+    # A complete cache loaded after reboot has no live analysis future.
+    # Start optional analysis off the playback thread, with the same short
+    # admission budget as a newly downloaded clip. Never re-block a cached
+    # reply on full-file word alignment.
+    prepared=self.pool.submit(self._schedule,item,None);item.timing_future=prepared
    try:
-    if prepared is not None:
-     timing_deadline=time.monotonic()+2
-     while not prepared.done():
-      check_cancel(cancel)
-      if time.monotonic()>timing_deadline:raise NativeAudioError('Word timing is taking too long')
-      time.sleep(.025)
-     schedule=prepared.result()
-    else:schedule=self._schedule(item,cancel)
+    timing_deadline=time.monotonic()+2
+    while not prepared.done():
+     check_cancel(cancel)
+     if time.monotonic()>timing_deadline:raise NativeAudioError('Word timing is taking too long')
+     time.sleep(.025)
+    schedule=prepared.result()
    except Exception:
     check_cancel(cancel)
     print(json.dumps({'phase':'timing_fallback','audio_preserved':True}),flush=True)

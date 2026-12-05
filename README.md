@@ -2,7 +2,7 @@
 
 # Muse Storyteller
 
-**Edition v0.7.9**
+**Edition v0.17.2 · clear offline listening cues and an unobstructed story view**
 
 ### A small companion. A better voice. Stories worth listening to.
 
@@ -30,9 +30,206 @@ This community edition adds the speech, reader, recorder, and control experience
 
 ---
 
+## New in v0.17
+
+- **Know when to speak.** Open **Settings → Offline transcribe**, tap **Record**, and wait for green **SPEAK NOW**. Clear microphone, saving, reading and paused cues replace guesswork. [Offline guide](docs/OFFLINE_TRANSCRIBE.md)
+- **Let the artwork breathe.** Tap **×** on the main conversation panel. A small **Text** button restores the reader, its Follow preference and the current highlighted word—even while paused. [Story controls](docs/ILLUSTRATED_STORIES.md#read-or-watch)
+
+## On the device
+
+Real device captures from **v0.17.1–v0.17.2**, using a public test story and an empty transcription session. Story images are cropped to omit the account/status header; interface pixels are unchanged. Click any image for the full published capture. [Screenshot notes](docs/SCREENSHOTS.md)
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/assets/screenshots/offline-ready.png"><img src="docs/assets/screenshots/offline-ready.png" width="320" alt="Offline Transcribe ready screen with a microphone card and Record button"></a><br>
+      <strong>Ready means ready to start</strong><br>
+      <sub>Tap Record, then wait for the green cue.</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/assets/screenshots/offline-listening.png"><img src="docs/assets/screenshots/offline-listening.png" width="320" alt="Green SPEAK NOW microphone card with live input bars and transcription activity"></a><br>
+      <strong>Green means you can speak</strong><br>
+      <sub>The live meter and pending-phrase count stay visible.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/assets/screenshots/story-artwork.png"><img src="docs/assets/screenshots/story-artwork.png" width="320" alt="Story illustration with the reader dismissed, a Text control and available playback controls"></a><br>
+      <strong>Give the artwork the screen</strong><br>
+      <sub>Tap × to hide the reader; Text brings it back.</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/assets/screenshots/story-reader.png"><img src="docs/assets/screenshots/story-reader.png" width="320" alt="Restored translucent reader with a highlighted word and Resume playback control"></a><br>
+      <strong>Return to the right word</strong><br>
+      <sub>Restore the reader—even while narration is paused.</sub>
+    </td>
+  </tr>
+</table>
+
+The centered **Stop · Pause/Resume · Restart** row remains available when the story reader is hidden. Unavailable actions dim automatically.
+
 If Muse is temporarily unreachable, the Core2 keeps the current unsent question in RAM and retries the connection with increasing, randomized waits (up to 60 seconds). The screen shows the attempt and real next-try countdown, with **Retry now** and **Cancel**. A new question replaces the queued one; rebooting clears it. Once a task has been sent, recovery checks for its matching reply without automatically posting that task again. Authentication and non-transient rejections require attention before automatic retries resume.
 
 Reconnect lookup reuses the existing background worker, avoiding a new internal-memory task allocation after the display and audio are running. Gateway errors (502/503/504) refresh the paired VM route once before backoff. Neither repair depends on this PC. A Muse server outage or refusal can still prevent an answer; automatic retries cannot grant server permissions.
+
+### An offline transcription workspace
+
+The microphone card clearly separates **READY TO RECORD**, **SPEAK NOW**, **SAVING LAST WORDS**, **READING ALOUD**, and **PLAYBACK PAUSED**. Speak only after the card turns green and says **SPEAK NOW**. This requires a confirmed active recording and fresh capture frames. The input waveform follows the real microphone level; ongoing decoding is shown separately, so you can keep talking while phrases are processed. Missing frames or stale Module status change the cue to **WAIT / MIC CHECK**.
+
+On the normal conversation panel, tap **×** to uncover the story artwork. A small **Text** button restores the panel with your Follow preference retained and the current spoken word refreshed. Narration, scene changes and playback controls continue while text is hidden. Offline transcription, Live conversation and the Library keep their essential text panels visible. This view preference resets at reboot. If the network artwork worker cannot start within its DMA-memory reserve, local illustrations can still be prepared in PSRAM at scene changes. That fallback makes no network request and leaves the network reserve unchanged.
+
+Open **Settings → Offline transcribe** (the first Settings row) for a full-screen local reader. **New** clears the view for a fresh session while keeping earlier recordings saved. Tap **Record**, wait for the green **SPEAK NOW** cue, and speak naturally. Whisper Base detects the language and creates an English translation after each short phrase. **Save** drains the final phrase and keeps both the original transcription and English text on the Module. Audio saving is optional and off by default. No Muse request or internet speech service is used.
+
+**Read** plays the saved English copy through Piper with the existing word highlighting, follow scrolling, Pause/Resume, Stop and Restart controls. It continues through all pages. **Tools** switches English/Original, browses pages and saved recordings, or enables compressed audio for the next recording. **Muse** saves any active recording before restoring normal online operation; your online voice and volume preferences remain saved. Rebooting into this workspace never starts recording automatically.
+
+This is phrase-based transcription, not an instantaneous word stream. Non-English input requires recognition and translation passes; language detection and translation can be wrong, especially on very short or noisy speech. Both source and translated text are retained for review. The tested AXERA adapter requires the matching offline model/runtime installation described in [validation](docs/VALIDATION.md).
+
+Saved English text now joins capture fragments into sentences and readable paragraphs. **Tools → Polish saved text / Local AI** optionally creates a separate edited copy using the installed Qwen 2.5 0.5B model. It visits every section in order, with neighbouring context, shows completed section counts, and supports cancellation and continuing from saved progress. **Formatted / AI copy**, **Raw English** and **Original words** let you compare the results; your source files are never overwritten. SD transcript exports include the English and AI copies plus language metadata.
+
+The small onboard model is suited to light cleanup, not dependable reconstruction of badly misheard speech. Checks reject lost numbers, negations, large omissions and unrelated rewrites; rejected sections keep their input. Review the result before relying on it. Editing uses approximately 50-word sections with eight words of context on either side, with a 256 KiB input limit. It is an optional saved-text task, not an extra delay during every live phrase. **Read** uses a fixed copy for the whole playback, retaining the existing word-following and controls. Capture now prefers short quiet gaps after four seconds, with a twelve-second maximum, and holds a previously confident language when a new fragment's language guess is weak.
+
+### A native live conversation
+
+The home screen's compact **Live chat** button starts an explicit hands-free call. Speak,
+then pause; Muse replies through its native audio stream and listens again.
+While listening, **Send turn** or the middle front button finishes your question.
+During a reply, **Interrupt** or the middle button lets you cut in; **End call**
+closes the microphone. The avatar and scrollable reader stay visible; full recognized
+sentences and Muse's replies replace the old short captions. Partial input text appears
+when the native service supplies it; the final sentence appears after its transcription
+arrives. Follow can be turned off to browse older text. It never starts at
+boot or silently reopens after an error. This uses your account’s live voice;
+your Aria/Piper story settings stay intact. See [live conversation](docs/LIVE_CONVERSATION.md)
+for hardware limits and validation scope.
+
+### Updates that find you
+
+The compact **Updates** button opens a private inbox. **Settings → Muse updates**
+controls receiving and spoken alerts; tap its cog for alert options. Keep Wi-Fi connected and both boards powered:
+new main-chat messages can arrive while the display sleeps, with reconnect/backoff
+rather than the former ten-minute idle disconnect.
+
+Reminders can use the registered **notification.show** device command. Updates wait
+for narration, recording and calls, then use matched-volume local Piper; mute is
+respected. Ordinary stories keep your selected Aria/Piper voice. Read, listen, mark
+read or delete individual updates. Eight recent previews survive a restart on Core2;
+full messages are archived separately on Module LLM and included in its database backup.
+
+This is the SDK's main chat/device-command delivery path, not a mirror of every
+phone push category. Power-off catch-up is not guaranteed by the public SDK.
+Automatic backend wake still needs a valid on-device sign-in. See
+[updates and reminders](docs/NOTIFICATIONS.md) for setup, limits and a test prompt.
+
+### A cover and scenes for your stories
+
+**Settings → Storybook** adds a book cover and relevant illustrations to narrated
+stories. Local graphics appear first; native Muse artwork replaces them when ready,
+without holding up speech. The reader opens in its two-line size to show the cover;
+tap its title for Card or Max. Playback controls and word-following remain available.
+
+Choose **Muse art + local graphics**, **Local graphics only**, or **Pictures off**.
+Offline AI stories also get covers and scene graphics, drawn entirely on the device
+with Wi-Fi disabled. These local illustrations are not a diffusion image model.
+Native Muse generation uses the existing account and may count toward its allowance;
+this adds no new provider, subscription or API key. Four pictures never limit a
+story to four paragraphs. See [illustrated stories](docs/ILLUSTRATED_STORIES.md).
+
+### An offline workspace, without Muse
+
+Open **Settings → Offline tools** for local dictation, note review, local AI chat
+and Piper readback. Wi-Fi stays paused in this workspace, including after a reboot.
+**Return to Muse** restores your saved network and online voice preferences;
+account pairing stays saved. The Module needs its own power.
+
+- Tap **Record** for continuous notes, or hold the middle button for one phrase.
+- **Stop & Save** drains final words before saving. Phrase updates use local English Whisper Base; they are not instant word-by-word captions.
+- **Tools** offers original/AI-cleaned text, note browsing, local readback, audio controls and Export to SD. Cleanup uses the installed local LLM and keeps the original.
+- Audio capture is optional and off by default in this workspace. SD exports keep device originals.
+- Choose **Tools → Local AI chat** to talk to the installed Qwen 0.5B model. Hold the middle button, wait for **LISTENING**, then release after your question. **Type** is an alternative.
+- Local answers can be read with Piper. **Tools** contains Pause/Resume, Stop, Read answer and older/newer local chats. **New** starts another saved chat; during work it becomes **Stop**.
+- Chat drafts and replies save automatically in a separate local database. Earlier/Later pages retain the full text; only bounded recent context is supplied to the small model. This activity does not enter Muse's allowance estimator.
+
+The local model has limited knowledge and can make mistakes. It cannot access Muse,
+email, reminders or the internet. Long dictation belongs in **Notes**; chat questions
+are bounded, with the original recorded transcript retained if a question is too long.
+Whisper updates arrive by phrase, rather than as instant per-word captions.
+
+### Troubleshooting that survives recovery
+
+The Core2 keeps a bounded history of connection results, voice-download timeouts,
+Module acknowledgements, Piper section fallback and recovery timing. It saves that
+history to a separate NVS namespace while audio is idle. The Module writes bounded,
+rotating local logs on a low-priority background worker. Neither logger records
+conversations, recordings, URLs, account information or credentials, or uploads logs.
+
+This separates a Muse/server error from a delayed file, UART acknowledgement,
+decoder/timing problem or local resource pressure. Successful recovery retains the
+preceding evidence. See [diagnostic collection and event codes](docs/DIAGNOSTICS.md).
+
+### Direct voice, recovery and word-following
+
+**Muse app voice — direct** downloads and checks the whole message clip before
+playback. It can therefore start later on long responses. **Aria** and **Helio**
+buffer by section, which is the better fit when start latency matters.
+
+Direct transfers rejoin the checked local cache after a lost acknowledgement and
+replay only the exact missing packet. A changed stream prefix is rejected, with
+one bounded clean retry; incomplete or corrupt audio is never admitted. Preparation
+has a three-minute overall limit, with shorter no-progress timeouts. If Direct
+cannot prepare a message, Piper reads that same message at the matched volume.
+The next message can use Direct again, and a completed Muse task is not reposted.
+
+Word-following now keeps usable acoustic anchors around numbers and estimates
+only the gaps, instead of discarding the whole reply's timing when one word fails
+alignment. Unaligned positions remain estimates; this does not promise perfect
+word timing for every native voice or identifier.
+
+### Optional automatic Muse wake
+
+Open **Settings → Muse → Automatic wake** for the dedicated sign-in page.
+Enter the sign-in address for your existing Muse account, tap **Send email code**, then use **Enter email code** to submit the emailed code directly
+on the device, then tap **Verify** (the keyboard checkmark also submits). Choose your existing account if the picker appears. The page shows
+each step and reports if a submission was rejected locally; verification codes
+do not belong in the advanced SDK-token field.
+**Email code and authenticator code are different stages.** Step 2 is labeled
+**Email code** and uses the code sent by Muse email. If Meta requires two-factor
+verification, step 3 shows **Two-factor**. Select **Authenticator app**, tap
+**Use authenticator app**, then **Enter authenticator code**. The field is labeled
+**App code** and says **From authenticator app**; enter the current code from your
+Meta entry in that app. Do not put an authenticator code into the email-code field.
+For a supported SMS method, the screen instead offers **Send SMS security code**
+and **Enter SMS code**. The device supports these standard code methods; hardware
+security keys and other security checkpoints require the official Meta/Muse flow.
+
+The Core2 saves access only after the signed-in Muse VM matches its existing
+pairing. **Automatic wake** can be switched off, and **Remove wake access** removes
+this session without clearing Wi-Fi, pairing, narration settings, or saved chats.
+
+The candidate connects directly over the Core2's Wi-Fi. It checks the session,
+requests wake for the paired VM when needed, waits for the server to report
+RUNNING, then still requires the normal encrypted Muse connection to succeed.
+Session renewal runs in the background; no PC helper or open phone app is part
+of this runtime path. The Module LLM still needs its own power.
+
+This uses Muse's **unofficial web sign-in protocol**, including its official Meta
+session-bootstrap step when returned by native sign-in, not a documented wake-only
+API key. The credential goes only to Meta's fixed sign-in endpoint; redirected
+requests carry separate per-origin cookies and are limited to Muse/Meta auth paths.
+Meta can expire access or require another sign-in. Treat device flash
+backups as private account data. Owner email/authenticator sign-in and saved-session reboot persistence have passed
+on the reference device. A PC-off/phone-closed cold-wake test is still pending;
+see [validation](docs/VALIDATION.md).
+
+The sign-in screen stays awake for up to ten minutes while you enter the code. A nonsecret submission counter and stage distinguish a received code from an interrupted request.
+
+Short-screen text entry now keeps the input field above the keyboard for account,
+code, Wi-Fi, and other settings forms. Codes and passwords stay masked by default.
+Automatic wake is separate from incoming reminders: this preview does not mirror
+all Muse app notifications, and battery sleep can turn Wi-Fi off.
+The wake settings distinguish device pairing from saved wake access. A private
+last-wake record retains whether a wake was requested, the server state before it,
+and whether RUNNING was confirmed, so an already-awake server is not counted as a
+verified cold wake.
 
 Native Muse narration is an optional online path using the existing Muse account allowance,
 with Piper kept for offline narration. See [native voice setup and limits](docs/NATIVE-VOICE-DEVELOPMENT.md).
@@ -55,47 +252,14 @@ Sound now also offers **Muse app voice – direct**: it retrieves the response's
 native audio without asking Muse to create and deliver a separate file. It uses
 the Muse app's selected voice and pace; Helio/Aria retain the device's speed presets.
 
-## On the device
-
-Real screen captures from **v0.2.0**. Click a screen to view it at full size.
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <a href="docs/assets/screenshots/splash.png"><img src="docs/assets/screenshots/splash.png" width="320" alt="Gold-and-teal welcome splash with version 0.2.0"></a><br>
-      <strong>A welcome with personality</strong><br>
-      <sub>A brief welcome screen shows the software version. Tap anywhere to skip it.</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="docs/assets/screenshots/idle.png"><img src="docs/assets/screenshots/idle.png" width="320" alt="Idle conversation card with avatar, Following label and first-use hint; illustrative status values"></a><br>
-      <strong>Ready for your first conversation</strong><br>
-      <sub>The post-splash layout, before speaking. Header readings use Status Preview examples.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <a href="docs/assets/screenshots/voice-commands.png"><img src="docs/assets/screenshots/voice-commands.png" width="320" alt="On-device Voice Commands guide and purple playback controls"></a><br>
-      <strong>Commands within reach</strong><br>
-      <sub>Learn what to say without leaving the device.</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="docs/assets/screenshots/sound.png"><img src="docs/assets/screenshots/sound.png" width="320" alt="Sound settings with live microphone meter and Mic level slider"></a><br>
-      <strong>See it. Adjust it.</strong><br>
-      <sub>A live microphone meter and familiar sliders in Sound.</sub>
-    </td>
-  </tr>
-</table>
-
-The purple transport row uses equally sized **Stop · Pause/Resume · Restart** buttons.
-Unavailable actions dim automatically; Pause changes to Resume during paused playback.
-
 ## What this edition adds
 
 | | Addition | The difference you notice |
 |---|---|---|
 | 🎙️ | **English Whisper Base** | Local recognition for hold-to-talk and Recorder. The model stays loaded between recordings. |
 | 🔊 | **Piper narration** | The tested U.S. English Lessac-low voice, with Slow / Normal / Fast pacing and sentence-aware buffering. |
-| 📖 | **A reader that follows** | Word highlighting and automatic scrolling follow playback. Switch between Card, Max, and two-line views; turn Follow off to read freely. |
+| 🎧 | **Offline Transcribe** | A full-screen local dictation workspace, automatic language detection, English translation, optional guarded AI cleanup, and highlighted Piper readback. Clear cues show when to speak. |
+| 📖 | **A reader that follows** | Word highlighting and automatic scrolling follow playback. Switch between Card, Max, and two-line views; turn Follow off to read freely. Use × / Text to reveal the artwork and return to your place. |
 | ⏯️ | **Centered playback controls** | Stop, Pause/Resume, and Restart remain available in the conversation and Settings. Restart reuses received text rather than requesting a new answer. |
 | ✨ | **Readable formatting** | Prose wraps to the card width, with clean paragraph spacing and bold speaker labels and headings. Emphasis, lists, quotes, code, and links stay readable while word highlighting follows playback. |
 | 🎚️ | **Settings that actually change** | Explicit spoken commands apply volume, mute, brightness, and speech speed, then confirm the stored value. Muting is visible in the header. |

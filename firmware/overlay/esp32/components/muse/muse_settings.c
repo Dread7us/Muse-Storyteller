@@ -15,6 +15,7 @@
  */
 
 #include "muse_settings.h"
+#include "muse_offline_boot.h"
 
 #include <string.h>
 
@@ -38,11 +39,12 @@ static struct {
     uint8_t module_mic_level;
     bool speech_follow;
     uint8_t speech_speed;
-    uint8_t voice_source,muse_voice;
-    uint8_t brightness;
+    uint8_t voice_source,muse_voice,offline_mode;
+    uint8_t brightness,story_art;
     uint16_t sleep_s;
     bool recorder_sleep_enforced;
     bool startup_splash;
+    bool offline_read;
     bool wifi_on;
     bool ble_on;
     char ssid[MUSE_SSID_MAX + 1];
@@ -61,6 +63,8 @@ static struct {
     .sleep_s = 120,
     .recorder_sleep_enforced = true,
     .startup_splash = true,
+    .offline_read = true,
+    .story_art = 2,
     .wifi_on = true,
     .host = DEFAULT_HOST,
 };
@@ -139,6 +143,9 @@ esp_err_t muse_settings_init(void)
         s.speaker_on = b;
     }
     load_u8("mic_gain", &s.mic_gain);
+    load_u8(MUSE_OFFLINE_MODE_KEY, &s.offline_mode);s.offline_mode=clampi(s.offline_mode,0,3);
+    if(nvs_get_u8(s_nvs,"local_read",&b)==ESP_OK)s.offline_read=b!=0;
+    load_u8("story_art", &s.story_art);s.story_art=clampi(s.story_art,0,2);
     load_u8("voice_source", &s.voice_source);s.voice_source=clampi(s.voice_source,0,1);
     load_u8("muse_voice", &s.muse_voice);s.muse_voice=clampi(s.muse_voice,0,2);
     load_u8("speech_speed", &s.speech_speed);s.speech_speed=clampi(s.speech_speed,0,2);
@@ -175,6 +182,12 @@ void muse_settings_set_listener(muse_setting_cb_t cb)
     s_listener = cb;
 }
 
+int muse_settings_story_art(void){return s.story_art;}
+void muse_settings_set_story_art(int mode){s.story_art=clampi(mode,0,2);save_u8("story_art",s.story_art);}
+int muse_settings_offline_mode(void){return s.offline_mode;}
+bool muse_settings_offline_read(void){return s.offline_read;}
+void muse_settings_set_offline_read(bool on){s.offline_read=on;save_u8("local_read",on);}
+void muse_settings_set_offline_mode(int mode){mode=clampi(mode,0,3);if(s.offline_mode!=mode){s.offline_mode=mode;save_u8(MUSE_OFFLINE_MODE_KEY,mode);}}
 bool muse_settings_startup_splash(void){return s.startup_splash;}
 void muse_settings_set_startup_splash(bool on){s.startup_splash=on;save_u8("boot_splash",on);}
 int muse_settings_voice_source(void){return s.voice_source;}

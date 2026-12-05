@@ -9,6 +9,8 @@ IGNORE={'.git','.local','private','assets-downloads','__pycache__'}
 FORBIDDEN={'.pem','.key','.bin','.elf','.wav','.mp3','.pcm','.db','.sqlite','.sqlite3','.onnx','.deb','.zip','.gz','.exe','.dll','.so'}
 RULES={
     'credential-like token':r'\b(?:gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{30,}|mgst_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{24,})',
+    'reference-owner identity':r'\b'+('Ke'+'rrick')+r'\b',
+    'reference-owner location':r'\b(?:'+('Coos'+' Bay')+'|'+('97'+'420')+r')\b',
     'private key material':r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----',
     'personal workstation path':r'(?:[A-Za-z]:[\\/]'+('Us'+'ers')+r'[\\/][^\s"\']+|/'+('Us'+'ers')+r'/[^/\s]+/)',
     'account/contact address':r'[A-Za-z0-9_.+-]+@(?:gmail|hotmail|outlook)\.com',
@@ -17,6 +19,10 @@ RULES={
 
 # Exact publication allowlist: reviewed device UI only, no account or transcript data.
 REVIEWED_SCREENSHOTS={
+    'docs/assets/screenshots/story-reader.png': 'bbeaa127db443487d81e2c3c3f94b94bf22e7f63785e3de8f0398ed3aa3db2a7',
+    'docs/assets/screenshots/story-artwork.png': '99c497763c1db98570ceb6ad3d16bb6eabb6bb7b51fbffd417eb861cee8adb70',
+    'docs/assets/screenshots/offline-listening.png': '04489450dfdf073e4b09c38c276a62a4e8fc2a6c46f8a3fd4a7e3ad61bfea140',
+    'docs/assets/screenshots/offline-ready.png': '5881206e94023c7823ac0d1f426afe09d3d083cb44d55a64d912bbd5ee3b3367',
     'docs/assets/screenshots/idle.png': '71bd26e1215db102a7318db67b0008c5c2f7859f94b7a6add00bb8f905ca3b21',
     'docs/assets/screenshots/splash.png': 'befdcbc1c8cd59c5829ce382d5562a95ec0fbbe286bc21a3044debe1f5565286',
     'docs/assets/screenshots/voice-commands.png': '9b4bd853b37e6458861eeb708efa1972efdd1ca42268174ea308f6e48c15c47f',

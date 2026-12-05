@@ -52,6 +52,12 @@ typedef void (*muse_setting_cb_t)(muse_setting_t what);
 esp_err_t muse_settings_init(void);
 void muse_settings_set_listener(muse_setting_cb_t cb);
 
+int muse_settings_offline_mode(void); /* 0 Muse, 1 local notes, 2 local AI */
+void muse_settings_set_offline_mode(int mode);
+int muse_settings_story_art(void); /* 0 off, 1 local graphics, 2 Muse + local */
+void muse_settings_set_story_art(int mode);
+bool muse_settings_offline_read(void);
+void muse_settings_set_offline_read(bool on);
 bool muse_settings_startup_splash(void);
 void muse_settings_set_startup_splash(bool on);
 int muse_settings_voice_source(void); /* 0 local, 1 native Muse */

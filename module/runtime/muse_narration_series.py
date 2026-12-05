@@ -1,5 +1,6 @@
 """Play only complete, hash-checked and word-aligned narration sections."""
 import base64,hashlib,json,re,threading,time
+from muse_diagnostics import record as diagnostic
 from pathlib import Path
 from muse_speech_text import SpeechText
 
@@ -223,6 +224,7 @@ class Series:
 
     def play(self,backend,volume,cancel,on_play,on_buffering=None):
         from muse_voice_backend import check_cancel, match_offline_level
+        diagnostic("play_start",self.key,total=len(self.parts))
         position=0;total=0;blocks=0;words=0;paused=False;buffering=False
         try:
             while position<len(self.parts):
@@ -279,7 +281,9 @@ class Series:
                 if source_callback:source_callback(offline)
                 elif on_play:on_play()
                 buffering=False
-                backend.play(b''.join(pcm),volume,cancel)
+                diagnostic('section_start',self.key,index=position,ready=end,total=len(self.parts),offline=int(offline))
+                block_started=time.monotonic();backend.play(b''.join(pcm),volume,cancel)
+                diagnostic('section_end',self.key,index=position,ready=end,elapsed_ms=int((time.monotonic()-block_started)*1000))
                 total+=sum(map(len,pcm));blocks+=1;words+=len(schedule);position=end
             until=time.monotonic()+90
             while not self.sealed:
@@ -290,6 +294,7 @@ class Series:
             offline_sections=sum(getattr(item,'offline',False) for item in self.items.values())
             result=dict(complete=True,pcm_bytes=total,played_pcm_bytes=total,blocks=blocks,words=words,
                         sections=position,aligned=not offline_sections,offline_sections=offline_sections)
+            diagnostic('play_end',self.key,ready=position,total=len(self.parts),offline=int(offline_sections))
             (self.folder/'last-playback.json').write_text(json.dumps(result));return result
         finally:
             callback=getattr(backend,'playback_state_callback',None)

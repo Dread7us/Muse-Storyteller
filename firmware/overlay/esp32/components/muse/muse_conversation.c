@@ -79,5 +79,11 @@ bool muse_conversation_copy(char *out, size_t cap, uint32_t *version, size_t *la
 
 uint32_t muse_conversation_add(bool user,const char *text){return conversation_add(user,text,true);}
 uint32_t muse_conversation_add_transient(bool user,const char *text){return conversation_add(user,text,false);}
+bool muse_conversation_update(uint32_t id,const char *text){
+    if(!s_lock||!s_model)return false;
+    xSemaphoreTake(s_lock,portMAX_DELAY);
+    bool ok=muse_conversation_model_update(s_model,id,text);if(ok)s_version++;
+    xSemaphoreGive(s_lock);return ok;
+}
 
 void muse_conversation_diagnostic(uint32_t *version,unsigned *count,size_t *bytes){if(!s_lock||!s_model)return;xSemaphoreTake(s_lock,portMAX_DELAY);*version=s_version;*count=s_model->count;*bytes=s_model->len;xSemaphoreGive(s_lock);}

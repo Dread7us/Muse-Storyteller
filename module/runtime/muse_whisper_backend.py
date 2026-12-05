@@ -41,12 +41,19 @@ class Backend:
  def stop_asr(self):
   if self._asr:self._asr.abort()
  def asr_finished(self):return self._asr.done()
+ def set_multilingual(self,enabled):
+  if not enabled:
+   self._asr.abort();deadline=time.monotonic()+65
+   while (self._asr.busy or not self._asr.jobs.empty()) and not self._asr.failure and time.monotonic()<deadline:time.sleep(.02)
+   if not self._asr.healthy():self.prepare_ready()
+  self._asr.set_multilingual(enabled)
+ def transcription_status(self):return dict(decoding=self._asr.busy,queued=self._asr.jobs.qsize(),capture_live=time.monotonic()-self._asr.last_frame<2.)
  def recv(self,timeout=.1):
   end=time.monotonic()+timeout
   while True:
    try:text=self._asr.poll()
    except RuntimeError as exc:raise BridgeError(-12,'English recognition did not finish; please try again') from exc
-   if text is not None:return dict(work_id=self.asr_id,request_id=self.asr_request,object='asr.utf-8.stream',data=dict(delta=text,finish=True),error=dict(code=0,message=''))
+   if text is not None:return dict(work_id=self.asr_id,request_id=self.asr_request,object='asr.utf-8.stream',data=dict(delta=text,finish=True,translation=dict(self._asr.last_result)),error=dict(code=0,message=''))
    reply=self._legacy.recv(min(.025,max(0,end-time.monotonic())))
    if reply is not None and reply.get('work_id')!=self.asr_id:return reply
    if time.monotonic()>=end:return None

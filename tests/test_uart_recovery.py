@@ -5,6 +5,7 @@ ROOT=Path(__file__).resolve().parents[1]
 def harness():
     source=(ROOT/'firmware/overlay/esp32/components/muse/muse_module_llm.c').read_text()
     send=source[source.index('bool muse_module_llm_send_line('):source.index('void muse_module_llm_session(')]
+    binary=source[source.index('bool muse_module_llm_send_binary('):source.index('static void recover_uart_framing(')]
     safe=source[source.index('static const char *uart_safe_json('):source.index('bool muse_module_llm_send_line(')]
     repair=source[source.index('static void recover_ascii_framing('):source.index('static uint32_t s_play_generation')]
     deadline=source[source.index('static void check_deadline('):source.index('static void runtime_task(')]
@@ -21,6 +22,7 @@ def harness():
 #include <iostream>
 #include <string>
 #include <vector>
+#include "muse_diagnostics.h"
 #include <algorithm>
 enum {OP_NONE,OP_HELLO,OP_STATUS,OP_LISTEN_BEGIN,OP_LISTEN,OP_LISTEN_END,OP_SPEAK,OP_CANCEL,MUSE_MODULE_LLM_DISCOVERING};
 struct framer_t {char *data=nullptr;size_t cap=0;};
@@ -50,15 +52,17 @@ static bool s_tx_mutex=true;static std::string wire;static std::vector<size_t> b
 #define portMAX_DELAY 0
 #define ESP_OK 0
 #define pdMS_TO_TICKS(x) (x)
-static void xSemaphoreTake(bool,int){}
+#define pdTRUE 1
+static int semaphore_result=1;
+static int xSemaphoreTake(bool,int){return semaphore_result;}
 static void xSemaphoreGive(bool){}
-static int uart_write_bytes(int,const char *s,size_t n){bursts.push_back(n);if((int)bursts.size()==fail_write)return -1;wire.append(s,n);return (int)n;}
+static int uart_write_bytes(int,const void *raw,size_t n){auto s=static_cast<const char *>(raw);bursts.push_back(n);if((int)bursts.size()==fail_write)return -1;wire.append(s,n);return (int)n;}
 static int uart_wait_tx_done(int,int){waits++;return ESP_OK;}
 static void vTaskDelay(int ticks){delays.push_back(ticks);}
 #define MALLOC_CAP_SPIRAM 1
 #define MALLOC_CAP_8BIT 2
 static char *heap_caps_malloc(size_t n,int){return (char*)malloc(n);}
-''' + safe + send + repair + r'''
+''' + safe + send + binary + repair + r'''
 int main(int argc,char **argv){assert(argc==2);std::string c=argv[1];runtime_t r;r.deadline=100;r.operation=OP_HELLO;
  if(c=="hello"){check_deadline(&r,100);assert(recovered==1&&flushed==1&&framer_reset==1&&!s_ready&&r.retry_at>100);}
  else if(c=="status"){r.operation=OP_STATUS;check_deadline(&r,100);assert(!recovered&&!s_ready);}
@@ -87,6 +91,20 @@ int main(int argc,char **argv){assert(argc==2);std::string c=argv[1];runtime_t r
  else if(c=="active_transfer"){assert(transfer_recovery_allowed(OP_SPEAK,false,true));assert(!transfer_recovery_allowed(OP_SPEAK,true,true));}
  else if(c=="listening_protected"){assert(!transfer_recovery_allowed(OP_LISTEN,false,true)&&!transfer_recovery_allowed(OP_LISTEN_BEGIN,false,true)&&!transfer_recovery_allowed(OP_LISTEN_END,false,true)&&!transfer_recovery_allowed(OP_CANCEL,false,true));}
  else if(c=="pacing"){for(size_t n:{2,147,179,900,1024,5000}){wire.clear();bursts.clear();waits=0;std::string payload(n,'a');assert(muse_module_llm_send_line(payload.c_str()));assert(wire==payload+"\n");assert(*std::max_element(bursts.begin(),bursts.end())<=128);assert(waits==(int)((n+127)/128));}}
+ else if(c=="live_bounded"){for(size_t n:{900,3600,4599}){wire.clear();bursts.clear();waits=0;delays.clear();std::string payload(n,'a');assert(muse_module_llm_send_live_line(payload.c_str()));assert(wire==payload+"\n"&&waits==(int)((n+127)/128)&&delays.size()==(n+127)/128);assert(*std::max_element(bursts.begin(),bursts.end())<=128);}wire.clear();bursts.clear();semaphore_result=0;assert(!muse_module_llm_send_live_line("{}")&&wire.empty());semaphore_result=1;assert(!muse_module_llm_send_live_line(std::string(4600,'a').c_str()));}
+ else if(c=="live_raw"){
+    std::string header=R"({"RAW":2560,"action":"live_step"})";
+    std::string body;for(unsigned i=0;i<2560;i++)body.push_back((char)(i&255));
+    auto bytes=reinterpret_cast<const uint8_t*>(body.data());
+    assert(muse_module_llm_send_binary(header.c_str(),bytes,body.size()));
+    assert(wire==header+body+"\n");
+    wire.clear();bursts.clear();waits=0;
+    assert(muse_module_llm_retry_live_binary(header.c_str(),bytes,body.size()));
+    assert(recovered==1&&wire==header+body+"\n"&&waits==5);
+    wire.clear();assert(!muse_module_llm_retry_live_binary(header.c_str(),bytes,8193));
+    assert(recovered==1&&wire.empty());
+ }
+ else if(c=="live_retry"){std::string payload="{\"seq\":7}";assert(muse_module_llm_retry_live_line(payload.c_str()));assert(wire=="}}}}}}}}\n"+payload+"\n");wire.clear();assert(!muse_module_llm_retry_live_line(std::string(4600,'a').c_str())&&wire.empty());}
  else if(c=="write_failure"){fail_write=2;std::string payload(900,'a');assert(!muse_module_llm_send_line(payload.c_str()));assert(wire.size()==128&&bursts.size()==2);}
  else if(c=="framing_flush"){recover_ascii_framing();assert(wire=="}}}}}}}}\n"&&waits==2);assert((bursts==std::vector<size_t>{8,1}));assert((delays==std::vector<int>{20,20}));}
  else if(c=="brace_roundtrip"){std::string payload=R"({"data":{"text":"An unmatched { and escaped \"quote\" and a literal backslash \\{."}})";assert(muse_module_llm_send_line(payload.c_str()));std::cout<<wire;}
@@ -102,11 +120,15 @@ class UartRecovery(unittest.TestCase):
         if not compiler:raise unittest.SkipTest('Native compiler unavailable; Linux CI exercises production UART guards.')
         cls.tmp=tempfile.TemporaryDirectory();cls.addClassCleanup(cls.tmp.cleanup)
         src=Path(cls.tmp.name)/'uart.cpp';src.write_text(harness());cls.exe=Path(cls.tmp.name)/('uart.exe' if msvc else 'uart')
-        command=([compiler,'/nologo','/std:c++17','/EHsc',f'/Fe:{cls.exe}',str(src)] if msvc else
-                 [compiler,'-std=c++17','-O0',str(src),'-o',str(cls.exe)])
+        headers=ROOT/'firmware/overlay/esp32/components/muse'
+        command=([compiler,'/nologo','/std:c++17','/EHsc','/I'+str(headers),f'/Fe:{cls.exe}',str(src)] if msvc else
+                 [compiler,'-std=c++17','-O0','-I'+str(headers),str(src),'-o',str(cls.exe)])
         r=subprocess.run(command,cwd=cls.tmp.name,capture_output=True,text=True)
         if r.returncode:raise RuntimeError(r.stdout+r.stderr)
     def case(self,name):subprocess.run([str(self.exe),name],check=True,capture_output=True,text=True)
+    def test_live_packets_have_bounded_wait_and_small_receive_bursts(self):self.case("live_bounded")
+    def test_live_binary_packets_keep_arbitrary_bytes_and_exact_recovery(self):self.case("live_raw")
+    def test_live_retry_repairs_only_ascii_then_replays_exact_packet(self):self.case("live_retry")
     def test_sentence_buffering_does_not_expire_active_playback(self):self.case('buffering')
     def test_idle_hello_timeout_recovers_once(self):self.case('hello')
     def test_status_timeout_first_retries_hello(self):self.case('status')

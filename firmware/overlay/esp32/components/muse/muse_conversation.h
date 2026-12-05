@@ -11,6 +11,7 @@ void muse_conversation_init(void);
 void muse_conversation_clear(void);
 uint32_t muse_conversation_add(bool user, const char *text);
 uint32_t muse_conversation_add_transient(bool user,const char *text);
+bool muse_conversation_update(uint32_t id,const char *text);
 void muse_conversation_bind_speech(uint32_t id);
 void muse_conversation_diagnostic(uint32_t *version,unsigned *count,size_t *bytes);
 bool muse_conversation_word_position(uint32_t version, unsigned start, unsigned end, size_t *out_start, size_t *out_end);

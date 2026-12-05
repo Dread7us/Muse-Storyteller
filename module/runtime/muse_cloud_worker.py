@@ -1,7 +1,8 @@
 """Paired-device native audio uploads, off the voice/control router thread."""
 import queue
 import threading
-import base64,hashlib,json,re
+import base64,hashlib,json,re,time
+from muse_diagnostics import record as diagnostic,resource_fields,error_kind,error_detail,OPS,ERRORS
 from muse_native_audio import Store, NativeAudioError
 
 def checked_payload(data):
@@ -47,26 +48,41 @@ class CloudWorker:
         self.thread.start()
 
     def submit(self, req):
+        req['_diag_enqueued']=time.monotonic()
         try:self.jobs.put_nowait(req)
-        except queue.Full:self.emit(req['route'],self.response(req,'cloud',code=-35,message='Audio cache busy'))
+        except queue.Full:
+            diagnostic('native_queue',code=-35,busy=1)
+            self.emit(req['route'],self.response(req,'cloud',code=-35,message='Audio cache busy'))
 
     def run(self):
         while True:
             req = self.jobs.get()
             if req is None:return
-            self.active.set()
+            self.active.set();started=time.monotonic();operation='unknown';key=''
+            queue_ms=int((started-req.get('_diag_enqueued',started))*1000)
+            if queue_ms>1000:diagnostic('native_queue',queue_ms=queue_ms)
             try:
                 try:
                     with self.engine.lock:
                         allowed = self.engine.ready and req['session']==self.engine.session
                     if not allowed:raise NativeAudioError('Wait for the paired device session')
-                    result = self.store.request(checked_payload(req['data']),req['session'])
+                    payload=checked_payload(req['data']);operation=payload.get('op','unknown');operation=operation if operation in OPS else 'unknown'
+                    key=payload.get('key','');key=key if isinstance(key,str) and re.fullmatch('[0-9a-f]{24}',key) else ''
+                    if operation in ('series_begin','begin'):diagnostic('native_begin',key,op=operation)
+                    result = self.store.request(payload,req['session'])
+                    if operation in ('series_seal','end'):diagnostic('native_end',key,op=operation)
+                    if operation=='part_offline':diagnostic('section_fallback',key,index=int(payload.get('index',0)))
                     reply = self.response(req,'cloud',result=result)
                 except Exception as error:
+                    kind=type(error).__name__;kind=kind if kind in ERRORS else 'OtherError'
+                    diagnostic('native_error',key,op=operation,code=-35,error_type=kind,kind=error_kind(error),detail=error_detail(error),elapsed_ms=int((time.monotonic()-started)*1000),**resource_fields())
                     message=str(error) if isinstance(error,NativeAudioError) else 'Native audio cache failed'
                     reply = self.response(req,'cloud',code=-35,message=message)
                 self.emit(req['route'],reply)
-            finally:self.active.clear()
+            finally:
+                elapsed=int((time.monotonic()-started)*1000)
+                if elapsed>750:diagnostic('native_slow',key,op=operation,elapsed_ms=elapsed,queue_ms=queue_ms,**resource_fields())
+                self.active.clear()
 
     def close(self):
         # Router teardown must not acknowledge a still-running speaker.

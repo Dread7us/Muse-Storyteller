@@ -1,13 +1,27 @@
 """Scoped vendor LLM client: only its own task is created and released."""
-import json,os,re,time,uuid
+import json,os,re,time,uuid,fcntl
 from pathlib import Path
 import muse_zmq as zmq
 from muse_voice_backend import encode,pack_pair,unpack_pair
 MODEL='qwen2.5-0.5B-prefill-20e'
 SYSTEM='You edit speech transcripts. Fix spelling, grammar and misheard words. Keep every detail. Never shorten, answer or explain. Output only the complete corrected sentence. Join mis-split words, for example land turn may mean lantern. Use common sense, but do not invent details.'
 class LocalCleaner:
- def __init__(self,check=lambda:None):
-  self.check=check;self.context=zmq.Context();self.route='ipc:///tmp/musevoice/client-'+uuid.uuid4().hex[:24]+'.sock';self.pull=self.context.socket(zmq.PULL,timeout_ms=100,max_bytes=65536);self.pull.bind(self.route);self.task=None;self.feed=None;self.feed_id=None;self.setup_pending=False;self.owner=Path("/var/lib/muse-core2-bridge/transcript-review-owned.json");self.boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip();self.recover_owned()
+ def __init__(self,check=lambda:None,system=SYSTEM,scope='review',max_tokens=256):
+  if scope not in ('review','chat'):raise ValueError('Invalid local model owner')
+  self.lease=open('/var/lib/muse-core2-bridge/local-model.lock','a');os.chmod(self.lease.name,0o600)
+  try:fcntl.flock(self.lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
+  except Exception:self.lease.close();raise
+  self.system=system;self.scope='muse_clean_asr' if scope=='review' else 'muse_local_chat_asr';self.max_tokens=max(64,min(384,max_tokens))
+  self.check=check;self.context=zmq.Context();self.route='ipc:///tmp/musevoice/client-'+uuid.uuid4().hex[:24]+'.sock';self.pull=self.context.socket(zmq.PULL,timeout_ms=100,max_bytes=65536);self.pull.bind(self.route);self.task=None;self.feed=None;self.feed_id=None;self.setup_pending=False;self.owner=Path("/var/lib/muse-core2-bridge/transcript-review-owned.json");self.boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+  if scope=='chat':self.owner=self.owner.with_name('local-chat-owned.json')
+  try:
+   # With the exclusive lease, recover either of our two fixed owners after
+   # a crash. Match boot, exact feed and model; never touch a vendor task.
+   own_scope,own_file=self.scope,self.owner
+   for prior_scope,prior_file in (('muse_clean_asr','transcript-review-owned.json'),('muse_local_chat_asr','local-chat-owned.json')):
+    self.scope=prior_scope;self.owner=own_file.with_name(prior_file);self.recover_owned()
+   self.scope,self.owner=own_scope,own_file
+  except Exception:self.close();raise
  def remember(self):
   tmp=self.owner.with_suffix('.new')
   with tmp.open('w') as f:os.chmod(tmp,0o600);json.dump(dict(boot=self.boot,feed=self.feed_id,task=self.task),f);f.flush();os.fsync(f.fileno())
@@ -17,7 +31,7 @@ class LocalCleaner:
   old=json.loads(self.owner.read_text())
   if old.get('boot')!=self.boot:self.owner.unlink();return
   feed=old.get('feed')
-  if not re.fullmatch(r'muse_clean_asr\.[0-9]{1,10}',str(feed)):raise ValueError('Invalid local review owner')
+  if not re.fullmatch(re.escape(self.scope)+r'\.[0-9]{1,10}',str(feed)):raise ValueError('Invalid local review owner')
   saved=self.check;self.check=lambda:None
   try:
    reply=self.receive(self.send('llm','taskinfo'),10)
@@ -53,10 +67,10 @@ class LocalCleaner:
   if not self.feed:
    available=int(re.search(r'MemAvailable:\s+(\d+)',Path('/proc/meminfo').read_text())[1])*1024
    if available<200*1024**2:raise RuntimeError('Insufficient free memory for review')
-   n,ports=unpack_pair(self.sysrpc('register_unit','muse_clean_asr'));out,_=unpack_pair(ports);assert n.isdigit() and out.startswith(b'ipc:///tmp/llm/');self.feed_id='muse_clean_asr.'+n.decode();self.remember()
+   n,ports=unpack_pair(self.sysrpc('register_unit',self.scope));out,_=unpack_pair(ports);assert n.isdigit() and out.startswith(b'ipc:///tmp/llm/');self.feed_id=self.scope+'.'+n.decode();self.remember()
    self.feed=self.context.socket(zmq.XPUB,timeout_ms=5000,max_bytes=16384);self.feed.bind(out.decode())
   self.setup_pending=True
-  identity=self.send('llm','setup',dict(model=MODEL,response_format='llm.utf-8.stream',input=[self.feed_id],enoutput=True,max_token_len=256,prompt=SYSTEM),'llm.setup');saved=self.check;self.check=lambda:None
+  identity=self.send('llm','setup',dict(model=MODEL,response_format='llm.utf-8.stream',input=[self.feed_id],enoutput=True,max_token_len=self.max_tokens,prompt=self.system),'llm.setup');saved=self.check;self.check=lambda:None
   try:reply=self.receive(identity,90)
   finally:self.check=saved
   task=reply.get('work_id');assert re.fullmatch(r'llm\.[0-9]{1,10}',str(task));self.task=task;self.setup_pending=False;self.remember();self.check()
@@ -64,11 +78,13 @@ class LocalCleaner:
   while time.monotonic()<end:
    if self.feed.readable(100) and self.feed.recv()==b'\x01':return
   raise TimeoutError('Local cleaner subscription missing')
- def correct(self,text):
+ def correct(self,text):return self.generate('Correct this transcript: '+text)
+ def generate(self,text):
   self.check()
   if self.task:self.release()
   self.setup()
-  identity='clean-'+uuid.uuid4().hex[:16];self.feed.send(encode(dict(request_id=identity,work_id=self.task,action='inference',zmq_com=self.route,object='llm.utf-8',data='Correct this transcript: '+text)));end=time.monotonic()+45;pieces=[]
+  if callable(getattr(self,'on_ready',None)):self.on_ready()
+  identity='clean-'+uuid.uuid4().hex[:16];self.feed.send(encode(dict(request_id=identity,work_id=self.task,action='inference',zmq_com=self.route,object='llm.utf-8',data=text)));end=time.monotonic()+45;pieces=[]
   while time.monotonic()<end:
    self.check()
    if not self.pull.readable(100):continue
@@ -101,6 +117,6 @@ class LocalCleaner:
    if self.feed:self.feed.close()
    if self.feed_id:self.sysrpc('release_unit',self.feed_id)
    if not self.task and not self.setup_pending and self.owner.exists():self.owner.unlink()
-   self.pull.close();self.context.close()
+   self.pull.close();self.context.close();self.lease.close()
    try:Path(self.route[6:]).unlink()
    except FileNotFoundError:pass

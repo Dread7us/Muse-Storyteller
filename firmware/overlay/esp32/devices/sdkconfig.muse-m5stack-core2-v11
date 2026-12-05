@@ -42,12 +42,16 @@ CONFIG_BSP_PMU_AXP2101=y
 CONFIG_MUSE_HATCH=y
 CONFIG_MUSE_MODULE_LLM=y
 # CONFIG_UART_ISR_IN_IRAM is not set
-# Exact task configurations verified in the reference hardware report (2026-10-25).
+# Exact task configurations verified in the reference-device speech report.
 # The additive musevoice bridge validates these tasks; no full catalog is used.
 CONFIG_MUSE_MODULE_LLM_ASR_SERVICE="asr"
 CONFIG_MUSE_MODULE_LLM_ASR_MODEL="sherpa-ncnn-streaming-zipformer-20M-2023-02-17"
 CONFIG_MUSE_MODULE_LLM_TTS_SERVICE="melotts"
 CONFIG_MUSE_MODULE_LLM_TTS_MODEL="melotts_zh-cn"
 CONFIG_LV_DEF_REFR_PERIOD=16
-# CONFIG_LV_USE_SNAPSHOT is not set
+CONFIG_LV_USE_SNAPSHOT=y
+# Original ESP32 uses register-based AES, not the DMA staging path disabled
+# by the shared Muse profile. Keep native voice encryption off the slow
+# software AES tables while preserving the internal DMA-memory reserve.
+CONFIG_MBEDTLS_HARDWARE_AES=y
 # This profile never downloads models or uses a paid ASR/TTS endpoint.

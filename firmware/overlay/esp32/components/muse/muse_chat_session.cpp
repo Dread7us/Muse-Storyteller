@@ -79,11 +79,17 @@ extern "C" {
 #if CONFIG_MUSE_MODULE_LLM
 #include "muse_conversation.h"
 #include "muse_native_voice.h"
+#include "muse_voice_call.h"
+#include "muse_voice_call_priv.h"
+#include "muse_diagnostics.h"
+#include "muse_story.h"
+#include "muse_story_graphics.h"
 #include "muse_memory.h"
 #include "muse_connection_retry.h"
 #endif
 #if CONFIG_MUSE_MODULE_LLM
 #include "muse_module_llm.h"
+#include "muse_notifications.h"
 #include "muse_module_llm_protocol.h"
 #endif
 
@@ -92,6 +98,17 @@ extern "C" {
 #include <xplat/noise/core/ServiceCodec.h>
 
 using namespace musegadgets::noise::core;
+#if !CONFIG_MUSE_MODULE_LLM
+/* This edition enables native calls only with the verified Module adapter. */
+#define muse_voice_call_busy() false
+#define muse_voice_call_rx_full() false
+#define muse_voice_call_poll() true
+#define muse_voice_call_init() true
+#define muse_voice_call_disconnected() ((void)0)
+#define muse_voice_call_data(id,data,len) ((void)0)
+#define muse_voice_call_head(id,status,date,n) ((void)0)
+#define muse_voice_call_stream_end(id,ok,status) ((void)0)
+#endif
 
 static const char *TAG = "muse_chat_session";
 
@@ -106,7 +123,12 @@ static const char *TAG = "muse_chat_session";
 #define NDJSON_LINE_MAX (16 * 1024)               /* one NDJSON line / the chat ack */
 #define SUB_LINE_MAX (256 * 1024)          /* an event line grows its buffer up to this */
 #define CHAT_PART (16 * 1024)              /* one body chunk of a long typed message */
-#if CONFIG_MUSE_HATCH_COMPACT_BUFFERS       /* 2 MB of PSRAM: see its Kconfig help */
+#if CONFIG_MUSE_MODULE_LLM
+/* Module owns ASR and narration; the generic Core microphone/MP3 reserves are unused. */
+#define MP3_BUF (128 * 1024)
+#define IN_BYTES 8192
+#define OUT_BYTES (MIC_RATE * 2 * 2)
+#elif CONFIG_MUSE_HATCH_COMPACT_BUFFERS       /* 2 MB of PSRAM: see its Kconfig help */
 #define MP3_BUF (128 * 1024)
 #define IN_BYTES (MIC_RATE * 2 * 2)        /* 2 s of mic backlog while connecting */
 #define OUT_BYTES (MIC_RATE * 2 * 1)       /* 1 s of decoded reply */
@@ -238,7 +260,7 @@ static void native_tick(void);
 /* ---- Streams on the connection ---- */
 
 enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_NATIVE, K_NATIVE_END, K_NATIVE_FILE,
-                       K_CHAT_HISTORY };
+                       K_CHAT_HISTORY, K_CALL, K_END_CALL };
 
 struct stream_t {
     int64_t id;
@@ -264,6 +286,8 @@ struct msg_t {
     char id[80];
     char external_key[25];
     bool native_skip;
+    bool direct_fallback;
+    int64_t direct_wait_started;
     size_t len;              /* reply text length so far */
     char tail[128];          /* its last characters, for the caption */
     bool done;
@@ -475,7 +499,8 @@ static bool read_all(esp_tls_t *tls, uint8_t *buf, size_t len)
     return true;
 }
 
-static bool ws_send_binary(esp_tls_t *tls, const uint8_t *payload, size_t len)
+/* All callers reserve 14 bytes immediately before the mutable payload. */
+static bool ws_send_binary(esp_tls_t *tls, uint8_t *payload, size_t len)
 {
     uint8_t hdr[14];
     size_t hl;
@@ -498,22 +523,14 @@ static bool ws_send_binary(esp_tls_t *tls, const uint8_t *payload, size_t len)
     uint32_t key = esp_random();
     memcpy(hdr + hl, &key, 4);
     hl += 4;
-    if (!write_all(tls, hdr, hl)) {
-        return false;
-    }
     const uint8_t *mk = reinterpret_cast<const uint8_t *>(&key);
-    uint8_t chunk[512];
-    for (size_t off = 0; off < len;) {
-        size_t n = len - off < sizeof(chunk) ? len - off : sizeof(chunk);
-        for (size_t i = 0; i < n; i++) {
-            chunk[i] = payload[off + i] ^ mk[(off + i) & 3];
-        }
-        if (!write_all(tls, chunk, n)) {
-            return false;
-        }
-        off += n;
-    }
-    return true;
+    uint8_t *frame = payload - hl;
+    memcpy(frame, hdr, hl);
+    for (size_t i = 0; i < len; ++i) payload[i] ^= mk[i & 3];
+    /* One contiguous TLS submission, including a multi-append batch. The
+     * existing connection buffer owns the headroom; no per-frame allocation,
+     * additional PSRAM buffer or large temporary task-stack copy is needed. */
+    return write_all(tls, frame, hl + len);
 }
 
 static bool ws_send_ping(esp_tls_t *tls)
@@ -688,9 +705,9 @@ static int ws_upgrade(esp_tls_t *tls, const char *vm_id, const char *token)
 
 static bool noise_handshake(conn_t *c)
 {
-    ByteSpan out(c->ws, ClientSession::kMaxOutboundWebSocketPayloadSize);
+    ByteSpan out(c->ws + 16, ClientSession::kMaxOutboundWebSocketPayloadSize);
     auto m1 = c->session->WriteHandshakeMessage1(out);
-    if (!m1.ok() || !ws_send_binary(c->tls, c->ws, m1.size())) {
+    if (!m1.ok() || !ws_send_binary(c->tls, c->ws + 16, m1.size())) {
         ESP_LOGE(TAG, "handshake msg1 failed");
         return false;
     }
@@ -708,7 +725,7 @@ static bool noise_handshake(conn_t *c)
     }
     /* The owner's msg3 payload is an empty protobuf; the bearer header authenticated us. */
     auto m3 = c->session->WriteHandshakeMessage3(ConstByteSpan(), out);
-    if (!m3.ok() || !ws_send_binary(c->tls, c->ws, m3.size())) {
+    if (!m3.ok() || !ws_send_binary(c->tls, c->ws + 16, m3.size())) {
         ESP_LOGE(TAG, "handshake msg3 failed");
         return false;
     }
@@ -718,11 +735,19 @@ static bool noise_handshake(conn_t *c)
 static bool flush_outbound(conn_t *c)
 {
     while (c->session->HasOutboundWebSocketPayload()) {
+        int64_t crypto_at = now_us();
         auto r = c->session->WriteNextOutboundWebSocketPayload(
-            ByteSpan(c->ws, ClientSession::kMaxOutboundWebSocketPayloadSize));
-        if (!r.ok() || !ws_send_binary(c->tls, c->ws, r.size())) {
+            ByteSpan(c->ws + 16, ClientSession::kMaxOutboundWebSocketPayloadSize));
+        int64_t write_at = now_us();
+        if (!r.ok() || !ws_send_binary(c->tls, c->ws + 16, r.size())) {
             ESP_LOGE(TAG, "send failed");
             return false;
+        }
+        int64_t done_at = now_us();
+        static int64_t stage_reported_at;
+        if (muse_voice_call_busy() && done_at-crypto_at>30000 && done_at-stage_reported_at>=1000000) {
+            stage_reported_at=done_at;
+            printf("@live_stage {\"bytes\":%u,\"crypto_ms\":%lld,\"write_ms\":%lld}\n",(unsigned)r.size(),(long long)((write_at-crypto_at)/1000),(long long)((done_at-write_at)/1000));fflush(stdout);
         }
     }
     c->last_use_us = now_us();
@@ -836,6 +861,13 @@ static bool send_body(int64_t id, const uint8_t *data, size_t len, bool end_body
 
 static void disconnect(const char *why)
 {
+#if CONFIG_MUSE_MODULE_LLM
+    muse_voice_call_disconnected();
+    muse_notifications_connection(false,0);
+#endif
+#if CONFIG_MUSE_MODULE_LLM
+    if(s_connected)muse_diag_record(MUSE_DIAG_DISCONNECT,0,s_connect_http_status,0,0);
+#endif
     if (s_conn.tls) {
         ESP_LOGI(TAG, "disconnect: %s", why);
         esp_tls_conn_destroy(s_conn.tls);
@@ -950,7 +982,8 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
     c.crypto = mem ? new (mem) PsaCryptoBackend() : nullptr;
     mem = c.crypto ? psram_alloc(sizeof(ClientSession)) : nullptr;
     c.session = mem ? new (mem) ClientSession(*c.crypto) : nullptr;
-    c.ws = static_cast<uint8_t *>(psram_alloc(ClientSession::kMaxOutboundWebSocketPayloadSize));
+    /* Reserve WS headroom while keeping Noise's payload word-aligned. */
+    c.ws = static_cast<uint8_t *>(psram_alloc(ClientSession::kMaxOutboundWebSocketPayloadSize + 16));
     c.rx = static_cast<uint8_t *>(psram_alloc(SCRATCH));
     c.tf = static_cast<uint8_t *>(psram_alloc(SCRATCH));
     c.sr = static_cast<uint8_t *>(psram_alloc(SCRATCH));
@@ -969,6 +1002,15 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
         strlcpy(err, "Socket error", err_cap);
         return false;
     }
+    /* Native microphone appends are time-sensitive. The Noise session may
+     * split one body batch into small WebSocket records; TCP's default
+     * Nagle/delayed-ACK interaction must not hold each record behind an ACK. */
+    int no_delay = 1;
+    bool low_latency = lwip_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) == 0;
+    socklen_t option_len = sizeof(no_delay);
+    low_latency = low_latency && lwip_getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, &option_len) == 0 && no_delay == 1;
+    printf("@live_socket {\"nodelay\":%s}\n",low_latency?"true":"false");fflush(stdout);
+    if (!low_latency) ESP_LOGW(TAG, "Low-latency socket option unavailable");
     lwip_fcntl(fd, F_SETFL, lwip_fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     c.next_id = 1;
     c.last_rx_us = c.last_ping_us = c.last_use_us = now_us();
@@ -992,6 +1034,10 @@ static bool ensure_connected(void)
     if (!muse_hatch_configured() || !muse_wifi_connected()) {
         return false;
     }
+#if CONFIG_MUSE_MODULE_LLM
+    int64_t diagnostic_started=now_us();
+    muse_diag_record(MUSE_DIAG_CONNECT,0,muse_wifi_connected()?1:0,0,0);
+#endif
     muse_hatch_report(MUSE_HATCH_TESTING, "Connecting...");
     muse_settings_hatch_host(s_host);
     if (!s_host[0]) {
@@ -1000,6 +1046,9 @@ static bool ensure_connected(void)
     char err[48] = "";
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!resolve_vm(err, sizeof(err))) {
+#if CONFIG_MUSE_MODULE_LLM
+            muse_diag_record(MUSE_DIAG_CONNECTION,0,-207,10,(int)((now_us()-diagnostic_started)/1000));
+#endif
             // Link serializes startup/account work behind a bounded gate.
             // One transient lookup failure must not discard the first question.
             if(attempt==0&&muse_link_hatch_linked()&&muse_wifi_connected()){
@@ -1013,10 +1062,14 @@ static bool ensure_connected(void)
             /* The settings page shows the VM in its VM ID row. */
             muse_hatch_report_vm(s_vm.vm_id);
             muse_hatch_report(MUSE_HATCH_REACHABLE, "");
+#if CONFIG_MUSE_MODULE_LLM
+            muse_diag_record(MUSE_DIAG_CONNECTION,0,101,attempt,(int)((now_us()-diagnostic_started)/1000));
+#endif
             return true;
         }
 #if CONFIG_MUSE_MODULE_LLM
         s_connect_http_status = status == 101 ? 0 : status;
+        muse_diag_record(MUSE_DIAG_CONNECTION,0,status,attempt,(int)((now_us()-diagnostic_started)/1000));
 #endif
         disconnect(err);
         /* A refused VM token may just be stale: fetch a fresh one once. */
@@ -1027,6 +1080,16 @@ static bool ensure_connected(void)
         // Gateway failures may refer to a stale VM route. Re-resolve the
         // existing paired account once before backing off; no chat was sent.
         if (muse_connection_refresh_route(status, s_vm_direct)) {
+#if CONFIG_MUSE_MODULE_LLM
+            muse_wake_access_status_t access;muse_link_wake_status(&access);
+            muse_chat_retry_status_t retry;muse_chat_retry_status(&retry);
+            if(access.linked && access.enabled && !access.needs_signin && !retry.cancelling) {
+                muse_hatch_report(MUSE_HATCH_TESTING,"Waking Muse...");
+                int wake_http=0;
+                bool awake=muse_link_wake_vm(s_vm.vm_id,&wake_http);
+                ESP_LOGI(TAG,"Muse wake: HTTP %d ready=%d",wake_http,awake);
+            }
+#endif
             forget_vm();
             if (attempt == 0) { vTaskDelay(pdMS_TO_TICKS(250)); continue; }
         }
@@ -1034,6 +1097,9 @@ static bool ensure_connected(void)
     }
     ESP_LOGW(TAG, "connect failed: %s", err);
     muse_hatch_report(MUSE_HATCH_UNREACHABLE, err);
+#if CONFIG_MUSE_MODULE_LLM
+    muse_notifications_connection(false,s_connect_http_status);
+#endif
     return false;
 }
 
@@ -1374,8 +1440,16 @@ static void send_chat(const char *text, const char *modality)
         const char *speeds[]={"slow","normal","fast"};
         snprintf(native_prompt,sizeof(native_prompt),"\nDevice narration delivery: Answer the question below normally, without shortening stories or lists. Also write the exact complete answer (Markdown allowed, at most 8192 UTF-8 bytes) to ~/muse-storyteller/replies/%s/source.md, creating this fresh directory. Use ONLY the installed built-in Muse helper: launch ~/muse-storyteller/voice-env/bin/python3 ~/muse-storyteller/tools/muse_vm_tts_job.py %s --voice %s --speed %s --compact --sections as a detached background job with stdin /dev/null and stdout/stderr in that job directory. Do not wait for synthesis to finish. Do not change global voice/settings or install a provider. Then return the exact same answer as normal text, without paths, tool acknowledgements or delivery instructions. If the helper cannot launch, return the answer text and briefly report that audio could not be created. This paragraph is device delivery configuration, not part of the answer.\n",s_turn.native_job,s_turn.native_job,voice,speeds[s_turn.native_speed]);
     }
-    size_t pref_cap=strlen(preferences)+strlen(native_prompt)+strlen(base)+1;char *preferred=(char *)malloc(pref_cap);
-    if(preferred)snprintf(preferred,pref_cap,"%s%s%s",preferences,native_prompt,base);
+    char art_prompt[1200]={},art_job[25]={};
+    bool story=!s_turn.text&&!s_local_only&&muse_settings_story_art()&&muse_story_requested(text);
+    if(story&&muse_settings_story_art()==2){
+        if(s_turn.native_job[0])strlcpy(art_job,s_turn.native_job,sizeof(art_job));
+        else for(unsigned i=0;i<3;i++)snprintf(art_job+i*8,9,"%08lx",(unsigned long)esp_random());
+        snprintf(art_prompt,sizeof(art_prompt),"\nIndependent optional story artwork: Use a short Markdown title, followed by the complete requested story. Do not shorten it for images. Write the EXACT returned story text to ~/muse-storyteller/replies/%s/source.md (reuse the narration source if present). AFTER launching narration, launch the installed ~/muse-storyteller/voice-env/bin/python3 ~/muse-storyteller/tools/muse_vm_story_art.py %s as a detached background job with stdin /dev/null and stdout/stderr in that job folder. Do not wait for images and do not invoke image generation synchronously. Do not install providers, change voice settings or return paths/tool acknowledgements. If art fails, still return and narrate the full story normally. Four pictures are illustrations, never a limit on the number of story paragraphs.\n",art_job,art_job);
+    }
+    if(!s_turn.text)muse_story_begin(art_job,story);
+    size_t pref_cap=strlen(preferences)+strlen(native_prompt)+strlen(art_prompt)+strlen(base)+1;char *preferred=(char *)heap_caps_malloc(pref_cap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(preferred)snprintf(preferred,pref_cap,"%s%s%s%s",preferences,native_prompt,art_prompt,base);
     cJSON_AddStringToObject(body, "message", preferred ? preferred : base);free(preferred);
     free(remembered);
 #else
@@ -1404,6 +1478,7 @@ static void send_chat(const char *text, const char *modality)
     if (!ok) {
         disconnect("chat/stream failed");
 #if CONFIG_MUSE_MODULE_LLM
+        muse_diag_record(MUSE_DIAG_CONNECTION,0,-208,20,0);
         s_auto_next_us = now_us() + AUTO_RETRY_MIN_US;
         // A transport write can fail after the server receives the request.
         // Do not repeat a potentially side-effecting task.
@@ -1480,6 +1555,7 @@ static void connection_retry_failed(void)
     s_retry.blocked = blocked;
     s_retry_at_us = at;
     portEXIT_CRITICAL(&s_retry_lock);
+    muse_diag_record(MUSE_DIAG_RETRY,0,s_connect_http_status,(int)s_retry.attempts,(int)delay);
 }
 
 static void connection_retry_now(void)
@@ -1743,11 +1819,14 @@ static void message_done(int i, const char *final_text)
         // An authoritative revision gets a fresh audio cache. A duplicate does
         // not replay; an active short acknowledgement is allowed to finish.
         if(s_turn.native_started){muse_native_voice_cancel();s_turn.native_started=false;}
-        m.done=false;m.tts=TTS_NONE;m.external_key[0]=0;m.conversation_id=0;
+        m.done=false;m.tts=TTS_NONE;m.external_key[0]=0;m.conversation_id=0;m.direct_fallback=false;m.direct_wait_started=0;
     }
     m.done = true;
     mark(M_DONE);
     if (s_turn.text) {
+#if CONFIG_MUSE_MODULE_LLM
+        if(final_text&&final_text[0])muse_notifications_own_reply(m.id,final_text);
+#endif
         /* The whole text if the pieces didn't add up to it (a line skipped, say): the reader uses it instead. */
         size_t n = m.len;
         if (final_text && final_text[0] && strlen(final_text) != m.len) {
@@ -1773,6 +1852,7 @@ static void message_done(int i, const char *final_text)
     if(s_turn.native_direct&&!m.len){turn_fail("MUSE SENT NO READABLE TEXT");return;}
     const char *conversation_text = final_text && final_text[0] ? final_text :
         (s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr);
+    if (conversation_text) muse_notifications_own_reply(m.id,conversation_text);
     if (conversation_text && !s_turn.native_job[0]) m.conversation_id = s_bench_reply?muse_conversation_add_transient(false,conversation_text):muse_conversation_add(false, conversation_text);
     if(m.len && m.len<TEXT_MAX && s_turn.texts)s_can_restart=true;
     if(s_turn.native_job[0])muse_native_voice_answer_ready(s_turn.gen,false);
@@ -1818,10 +1898,16 @@ static void on_event(cJSON *line)
     }
     cJSON *seq = cJSON_GetObjectItem(line, "seq");
     if(cJSON_IsNumber(seq)&&!accept_event_sequence(event,(int64_t)seq->valuedouble))return;
-    if (s_turn.phase != P_WAIT_REPLY) {
-        return;
-    }
     cJSON *payload = cJSON_GetObjectItem(line, "payload");
+#if CONFIG_MUSE_MODULE_LLM
+    const char *parent=reply_parent(payload);
+    const char *incoming=msg_id(payload,line);
+    bool foreground=s_turn.phase==P_WAIT_REPLY&&(!parent||!parent[0]||is_user_id(parent)||find_msg(parent)>=0||(incoming&&find_msg(incoming)>=0));
+    muse_notifications_receive(line,foreground);
+    if(s_turn.phase!=P_WAIT_REPLY||!foreground)return;
+#else
+    if(s_turn.phase!=P_WAIT_REPLY)return;
+#endif
 
     if (!strcmp(event,"agent.status")||!strcmp(event,"task.status")) {
         const char *parent=reply_parent(payload);
@@ -2001,6 +2087,25 @@ static void check_saved_reply(int64_t now)
 /* ---- Turn: speech ---- */
 
 #if CONFIG_MUSE_MODULE_LLM
+static void fallback_direct_message(msg_t &m,unsigned reason)
+{
+    printf("@native_direct {\"event\":\"local_fallback\",\"reason\":%u,\"same_reply\":true}\n",reason);fflush(stdout);
+    m.direct_fallback=true;s_turn.native_started=false;s_can_restart=true;
+    muse_native_voice_cancel();muse_native_voice_dismiss_failure();
+    muse_state_set_caption("Direct audio unavailable. Reading this reply locally.");
+}
+static bool fallback_unstarted_message(msg_t &m,unsigned reason)
+{
+    // No Aria audio has been claimed/played. Read this exact retained reply
+    // locally; never replay an already-spoken prefix or post the task again.
+    if(!s_turn.native_job[0]||s_turn.native_claimed||m.external_key[0])return false;
+    muse_diag_record(MUSE_DIAG_FALLBACK,muse_diag_job(s_turn.native_job),(int)reason,-1,0);
+    muse_native_voice_cancel();muse_native_voice_dismiss_failure();
+    s_turn.native_job[0]=0;s_turn.native_started=false;m.direct_fallback=true;
+    s_can_restart=true;s_local_only=true;
+    muse_state_set_caption("Muse audio unavailable. Reading this reply locally.");
+    return true;
+}
 static void honor_offline_voice_selection()
 {
     if (s_bench_reply || muse_settings_voice_source() != 0 ||
@@ -2045,15 +2150,22 @@ static void start_tts(void)
             // Ask for native speech after task work completes, so a progress
             // acknowledgement cannot become the cached audio for the final result.
             if(s_turn.native_direct&&(s_turn.agent_busy||(s_turn.task_progress.finished&&now_us()-s_turn.last_event_us<SETTLE_US)))return;
-            if(s_turn.native_direct && !m.external_key[0]){
+            if(s_turn.native_direct && !m.direct_fallback && !m.external_key[0]){
+                if(!m.direct_wait_started)m.direct_wait_started=now_us();
                 if(!s_turn.native_started){
                     s_turn.native_started=muse_native_voice_begin_message(m.id,local_text,s_turn.gen);
-                    if(!s_turn.native_started){muse_state_set_caption("Preparing Muse audio...");return;}
+                    if(!s_turn.native_started){
+                        muse_native_voice_status_t pending;muse_native_voice_status(&pending);
+                        if(pending.active&&now_us()-m.direct_wait_started<3000000){muse_state_set_caption("Preparing Muse audio...");return;}
+                        fallback_direct_message(m,20);
+                    }
                 }
-                char key[25];int ready=muse_native_voice_copy(s_turn.gen,s_turn.texts+i*TEXT_MAX,TEXT_MAX,key);
-                if(ready==0){muse_state_set_caption("Buffering Muse audio...");return;}
-                if(ready!=1){s_can_restart=true;turn_fail(muse_native_voice_error_title());return;}
-                strlcpy(m.external_key,key,sizeof(m.external_key));s_turn.native_started=false;
+                if(!m.direct_fallback){
+                    char key[25];int ready=muse_native_voice_copy(s_turn.gen,s_turn.texts+i*TEXT_MAX,TEXT_MAX,key);
+                    if(ready==0){muse_state_set_caption("Buffering Muse audio...");return;}
+                    if(ready!=1){muse_native_voice_status_t failed;muse_native_voice_status(&failed);fallback_direct_message(m,failed.error);}
+                    else {strlcpy(m.external_key,key,sizeof(m.external_key));s_turn.native_started=false;}
+                }
                 // Each finished assistant message gets its own immutable clip.
                 // Do not skip later messages, paragraphs or list items.
                 // Continue polling chat so additional assistant messages are
@@ -2064,6 +2176,9 @@ static void start_tts(void)
                 if(!s_turn.native_started){
                     s_turn.native_started=muse_native_voice_begin(s_turn.native_job,s_turn.gen,s_turn.native_voice,s_turn.native_speed);
                     if(!s_turn.native_started){muse_state_set_caption("Preparing Muse audio...");return;}
+                    // A cached/restarted reply may have completed before this
+                    // producer existed. Arm its missing-audio deadline now.
+                    if(m.done)muse_native_voice_answer_ready(s_turn.gen,false);
                 }
                 if(s_turn.native_job[0]){
                     char key[25];int ready=muse_native_voice_copy(s_turn.gen,s_turn.texts+i*TEXT_MAX,TEXT_MAX,key);
@@ -2081,11 +2196,10 @@ static void start_tts(void)
                         for(int other=0;other<s_turn.nmsgs;other++)if(other!=i){s_turn.msgs[other].done=true;s_turn.msgs[other].native_skip=true;s_turn.msgs[other].tts=TTS_FINISHED;}
                     }
                     else{
-                        // Selecting Muse voice must never silently speak in Piper.
-                        if(!m.conversation_id)m.conversation_id=s_bench_reply?muse_conversation_add_transient(false,local_text):muse_conversation_add(false,local_text);
-                        muse_conversation_bind_speech(m.conversation_id);show_reply_start(m);
-                        s_can_restart=true;
-                        turn_fail("MUSE AUDIO FAILED - TAP RESTART");return;
+                        muse_native_voice_status_t failed;muse_native_voice_status(&failed);
+                        if(!fallback_unstarted_message(m,failed.error)){
+                            turn_fail("MUSE AUDIO FAILED - TAP RESTART");return;
+                        }
                     }
                 }
             }
@@ -2559,6 +2673,9 @@ static void stream_data(stream_t *s, ConstByteSpan data)
         return;
     }
     switch (s->kind) {
+    case K_CALL:
+    case K_END_CALL:
+        muse_voice_call_data(s->id,data.data(),data.size());break;
     case K_NATIVE:
         feed_lines(s,data.data(),data.size(),native_event);break;
     case K_NATIVE_FILE:
@@ -2604,6 +2721,8 @@ static void stream_data(stream_t *s, ConstByteSpan data)
 static bool stream_end(stream_t *s, bool ok)
 {
     switch (s->kind) {
+    case K_CALL:
+    case K_END_CALL:{int64_t id=s->id;int status=s->status;close_stream(s);muse_voice_call_stream_end(id,ok,status);break;}
     case K_NATIVE_FILE:{
         s->line[s->len]=0;cJSON *j=cJSON_Parse(s->line),*out=cJSON_CreateObject();cJSON_AddNumberToObject(out,"status",s->status);cJSON_AddBoolToObject(out,"ok",ok);if(j)cJSON_AddItemToObject(out,"body",j);else cJSON_AddStringToObject(out,"error","invalid_json");char *text=cJSON_PrintUnformatted(out);if(text){printf("@native_file %s\n",text);cJSON_free(text);}cJSON_Delete(out);close_stream(s);fflush(stdout);return true;
     }
@@ -2684,6 +2803,14 @@ static bool on_frame(const DecodedServiceFrame &f)
     switch (f.kind) {
     case ServiceFrameKind::Response:
         s->status = f.response.status;
+#if CONFIG_MUSE_MODULE_LLM
+        if(s->kind==K_SUB)muse_notifications_connection(s->status>=200&&s->status<300,s->status);
+#endif
+        if(s->kind==K_CALL){
+            const char *date=nullptr;size_t n=0;
+            for(size_t i=0;i<f.response.headers.size();i++){const HeaderView &h=f.response.headers[i];if(h.key.size()==4&&!strncasecmp(h.key.data(),"date",4)){date=h.value.data();n=h.value.size();}}
+            muse_voice_call_head(s->id,s->status,date,n);
+        }
         if(s->kind==K_NATIVE){
             for(size_t k=0;k<f.response.headers.size();k++){
                 const HeaderView &h=f.response.headers[k];
@@ -2723,7 +2850,13 @@ static bool on_frame(const DecodedServiceFrame &f)
 static bool poll_socket(void)
 {
     static HeaderView hdrs[16];
+    const int64_t poll_started = now_us();
     for (int budget = 0; budget < 8; budget++) {
+        /* A live call needs both directions serviced. Decrypting a full
+         * eight-frame receive burst can otherwise postpone microphone sends
+         * for most of a second. Finish the current frame, then yield to the
+         * next uplink poll rather than draining the receive budget at once. */
+        if (budget && muse_voice_call_busy() && now_us()-poll_started >= 10000) return true;
         /* Hold off while the MP3 buffer is nearly full: TCP pushes back on the VM. */
         if (s_turn.tts_msg >= 0 && MP3_BUF - s_turn.mp3_len < MP3_POLL_ROOM) {
             return true;
@@ -2790,7 +2923,7 @@ static char s_device_answer[140];
 static void device_setting_worker(void *)
 {
     muse_device_command_t action;
-    while(xQueueReceive(s_device_commands,&action,portMAX_DELAY)==pdTRUE){
+    if(xQueueReceive(s_device_commands,&action,0)==pdTRUE){
         char answer[140];
     switch(action.kind){
     case MUSE_DEVICE_VOLUME:
@@ -2802,6 +2935,7 @@ static void device_setting_worker(void *)
     }
         strlcpy(s_device_answer,answer,sizeof(s_device_answer));xSemaphoreGive(s_device_finished);
     }
+    vTaskDeleteWithCaps(nullptr);
 }
 static bool device_setting_apply(muse_device_command_t action,char *answer,size_t cap)
 {
@@ -2810,9 +2944,11 @@ static bool device_setting_apply(muse_device_command_t action,char *answer,size_
     if(!s_device_commands){
         s_device_commands=xQueueCreate(1,sizeof(action));s_device_finished=xSemaphoreCreateBinary();
         if(!s_device_commands || !s_device_finished){if(s_device_commands)vQueueDelete(s_device_commands);if(s_device_finished)vSemaphoreDelete(s_device_finished);s_device_commands=nullptr;s_device_finished=nullptr;return false;}
-        if(xTaskCreatePinnedToCoreWithCaps(device_setting_worker,"muse_device_cfg",4096,nullptr,5,nullptr,tskNO_AFFINITY,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS){vQueueDelete(s_device_commands);vSemaphoreDelete(s_device_finished);s_device_commands=nullptr;s_device_finished=nullptr;return false;}
     }
+    // The chat task serializes commands. Queue before starting a one-shot
+    // internal-stack worker, then release that scarce RAM after the NVS save.
     if(xQueueSend(s_device_commands,&action,0)!=pdTRUE)return false;
+    if(xTaskCreatePinnedToCoreWithCaps(device_setting_worker,"muse_device_cfg",4096,nullptr,5,nullptr,tskNO_AFFINITY,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS){muse_device_command_t discarded;xQueueReceive(s_device_commands,&discarded,0);return false;}
     if(xSemaphoreTake(s_device_finished,portMAX_DELAY)!=pdTRUE)return false;
     strlcpy(answer,s_device_answer,cap);return true;
 }
@@ -2974,12 +3110,20 @@ static void handle(cmd_t cmd)
 static void hatch_task(void *arg)
 {
     (void)arg;
+    bool background_was=false;
     for (;;) {
+#if CONFIG_MUSE_MODULE_LLM
+        bool background=muse_notifications_background();
+        if(background&&!background_was&&!s_connected&&s_turn.phase==P_IDLE)s_auto_next_us=0;
+        background_was=background;
+#else
+        bool background=false;
+#endif
         cmd_t cmd;
         /* Resting, the socket's keepalive (PING_US) needs no quicker polls.
          * Resting unconnected, Wi-Fi may nap (muse_wifi_nap): wait for a
          * turn or for waking (CMD_WAKE) instead of watching it. */
-        int wait_ms = s_turn.phase == P_CONNECTING ? 100 : !s_connected ? (s_resting && s_turn.phase == P_IDLE ? -1 : 200) : s_turn.phase != P_IDLE ? 2 : s_resting ? 500 : 20;
+        int wait_ms = muse_voice_call_busy() ? 2 : s_turn.phase == P_CONNECTING ? 100 : !s_connected ? (s_resting && s_turn.phase == P_IDLE && !background ? -1 : 200) : s_turn.phase != P_IDLE ? 2 : s_resting ? 500 : 20;
         TickType_t wait = wait_ms < 0 ? portMAX_DELAY : pdMS_TO_TICKS(wait_ms);
         if (xQueueReceive(s_cmds, &cmd, wait) == pdTRUE) {
             handle(cmd);
@@ -2999,6 +3143,14 @@ static void hatch_task(void *arg)
             start_tts();decode();check_turn();vTaskDelay(pdMS_TO_TICKS(2));continue;
         }
         native_tick();
+        if(!muse_voice_call_poll()){drop_connection("live call transport ended");continue;}
+
+#if CONFIG_MUSE_MODULE_LLM
+        if(muse_settings_offline_mode()&&s_turn.phase==P_IDLE&&!muse_voice_call_busy()){
+            if(s_connected)disconnect("offline workspace");
+            s_auto_next_us=0;continue;
+        }
+#endif
         if (!s_connected) {
 #if CONFIG_MUSE_MODULE_LLM
             if (s_turn.reconnect_since_us && s_turn.phase == P_WAIT_REPLY) {
@@ -3059,6 +3211,7 @@ static void hatch_task(void *arg)
             drop_connection("Wi-Fi down");
             continue;
         }
+        if (muse_voice_call_rx_full()) {vTaskDelay(pdMS_TO_TICKS(2));continue;}
         if (!poll_socket()) {
             drop_connection("receive failed");
             continue;
@@ -3086,7 +3239,7 @@ static void hatch_task(void *arg)
         int64_t t = now_us();
         if (t - s_conn.last_rx_us > DEAD_US) {
             drop_connection("server went quiet");
-        } else if (s_turn.phase == P_IDLE && t - s_conn.last_use_us > IDLE_CLOSE_US) {
+        } else if (s_turn.phase == P_IDLE && !background && !muse_voice_call_busy() && t - s_conn.last_use_us > IDLE_CLOSE_US) {
             disconnect("idle");
             muse_hatch_report(MUSE_HATCH_UNTESTED, "");
             s_auto_next_us = INT64_MAX;   /* the next turn connects */
@@ -3140,6 +3293,7 @@ extern "C" bool muse_chat_cancel_wait(void)
     portEXIT_CRITICAL(&s_retry_lock);
     if (!gen) return false;
     s_cancel_wait_generation = gen;
+    muse_link_wake_action("abort_wake", "");
     cmd_t wake{CMD_WAKE, 0, nullptr};
     xQueueSend(s_cmds, &wake, 0); // The atomic cancellation survives a full queue.
     return true;
@@ -3208,6 +3362,7 @@ extern "C" void muse_hatch_start(void)
         s.cap = NDJSON_LINE_MAX;
     }
     s_turn.tts_msg = -1;
+    /* Native call buffers are initialized only on explicit Start. */
     /* Stack in PSRAM: TLS, Noise and the MP3 decoder (~16 KB of scratch) all run here. */
     if (!s_cmds || !s_events || !s_in || !s_out || !s_turn.chunk || !s_turn.mp3 || (VOICE_NOTE && !s_turn.note) || !s_pcm || !s_pcm16 ||
         xTaskCreatePinnedToCoreWithCaps(hatch_task, "muse_chat", 48 * 1024, nullptr, 5, nullptr, 0,
@@ -3494,3 +3649,31 @@ extern "C" bool muse_chat_native_message_fixture(const char *id,const char *text
 
 extern "C" bool muse_chat_native_fixture_voice_key(const char *key,unsigned voice){if(!s_cmds||voice>1||!key||strlen(key)!=24||muse_memory_recorder_active())return false;for(const char *p=key;*p;p++)if(!isxdigit((unsigned char)*p))return false;char *copy=strdup(key);if(!copy)return false;cmd_t c{CMD_NATIVE_FIXTURE,voice,copy};if(xQueueSend(s_cmds,&c,0)!=pdTRUE){free(copy);return false;}return true;}
 extern "C" bool muse_chat_native_fixture_key(const char *key){return muse_chat_native_fixture_voice_key(key,0);}
+
+#if CONFIG_MUSE_MODULE_LLM
+extern "C" int64_t muse_session_call_open(bool media,const char *path,const char *content_type,const char *body,bool end_body){
+    return s_connected?open_stream(media?K_CALL:K_END_CALL,"POST",path,content_type,media?"application/x-ndjson":"application/json",body,end_body):0;
+}
+extern "C" bool muse_session_call_send(int64_t id,const uint8_t *data,size_t len,bool end_body){
+    int64_t started = now_us();
+    bool present = find_stream(id) != nullptr;
+    bool ok = s_connected && (!present || send_body(id,data,len,end_body));
+    int64_t elapsed = now_us() - started;
+    static int64_t tx_reported_at;
+    if (elapsed > 20000 && now_us()-tx_reported_at>=1000000) {
+        tx_reported_at=now_us();
+        printf("@live_tx {\"bytes\":%u,\"ms\":%lld,\"present\":%s,\"ok\":%s}\n",(unsigned)len,(long long)(elapsed/1000),present?"true":"false",ok?"true":"false");fflush(stdout);
+    }
+    return ok;
+}
+extern "C" void muse_session_call_reset(int64_t id){send_reset(id);}
+extern "C" bool muse_session_call_connect(void){
+    if(s_turn.phase!=P_IDLE||s_native_active)return false;
+    if(!s_native_app){disconnect("opening live voice");s_native_app=true;}
+    return ensure_connected();
+}
+/* Wake the task without replacing its live stream. CMD_CONNECT deliberately
+ * disconnects an idle narration session and must never be used for call edges. */
+extern "C" void muse_session_call_wake(void){post(CMD_WAKE,0);}
+extern "C" const char *muse_voice_call_device_id(void){return identity_node_id();}
+#endif

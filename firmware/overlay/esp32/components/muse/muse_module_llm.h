@@ -54,12 +54,15 @@ typedef enum {
  * configured local models, owns native audio, and never calls a paid service.
  * No full model catalog is required: hello validates the configured tasks. */
 bool muse_module_llm_send_line(const char *json);
+bool muse_module_llm_send_live_line(const char *json);
+bool muse_module_llm_retry_live_line(const char *json);
 /* Serial maintenance fixture: rejects recording, playback and native transfers. */
 bool muse_module_llm_test_framing_stall(bool active_playback);
 /* Bounded transfer owner recovery; refuses capture/playback/Recorder work. */
 bool muse_module_llm_recover_transfer_link(void);
 /* Vendor RAW header, exact binary body, then its framing newline. */
 bool muse_module_llm_send_binary(const char *json,const uint8_t *data,size_t length);
+bool muse_module_llm_retry_live_binary(const char *json,const uint8_t *data,size_t length);
 void muse_module_llm_session(char out[9]);
 esp_err_t muse_module_llm_speak_external(uint32_t generation,const char *text,unsigned volume,const char *key);
 esp_err_t muse_module_llm_start(void);

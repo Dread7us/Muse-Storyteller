@@ -45,6 +45,9 @@
 #include "identity.h"
 #include "sdk_token_console.h"
 #include "config_store.h"
+#if CONFIG_MUSE_ENABLED && CONFIG_MUSE_MODULE_LLM
+#include "muse_wake_auth.h"
+#endif
 #include "wifi_mgr.h"
 #include "wifi_known.h"
 #include "customer_product_info.h"
@@ -82,6 +85,11 @@
 #if CONFIG_MUSE_ENABLED
 #include "muse_glue.h"
 #include "muse_input.h"
+#if CONFIG_MUSE_MODULE_LLM
+#include "muse_offline_boot.h"
+#include "muse_diagnostics.h"
+#include "muse_notifications.h"
+#endif
 // Muse joins Wi-Fi from its own settings, before or without pairing.
 #define WIFI_WITHOUT_PAIRING 1
 #else
@@ -1869,6 +1877,15 @@ static cJSON *on_ws_command(
         return ble_commands_handle(command, params, request_id, session_generation);
     }
 #endif
+#if CONFIG_MUSE_ENABLED && CONFIG_MUSE_MODULE_LLM
+    if(!strcmp(command,"notification.show")){
+        const char *id=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params,"id"));
+        const char *text=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params,"text"));
+        if(!id||!*id||strlen(id)>96||!text||!*text||strlen(text)>8192)return command_error("invalid_params","id and complete text required (96 / 8192 bytes)");
+        if(!muse_notifications_push(id,text,false))return command_error("unavailable","Updates disabled or inbox unavailable");
+        cJSON *out=cJSON_CreateObject();cJSON_AddBoolToObject(out,"ok",true);cJSON_AddStringToObject(out,"delivery","received; speech queued when idle and unmuted");return out;
+    }
+#endif
     if (strcmp(command, "device.list_vms") == 0) {
         return list_vms_command();
     }
@@ -2341,6 +2358,8 @@ bool app_wifi_nap(void) {
 // Muse's and the voice board's own Hatch session reach the VM with these.
 typedef struct {
     const char *want_vm;
+    bool wake_only;
+    int http_status;
     char *vm_id;
     size_t id_cap;
     char *vm_name;
@@ -2366,6 +2385,12 @@ static const vm_info_t *find_vm_by_id(const vm_info_t *vms, int count, const cha
 static void hatch_vm_run(void *arg) {
     hatch_vm_request_t *req = arg;
     if (config_is_provisioned() && operation_gate_take(pdMS_TO_TICKS(15000), "Muse VM lookup")) {
+#if CONFIG_MUSE_MODULE_LLM
+        if (req->wake_only) {
+            req->ok = muse_wake_auth_wake(req->want_vm,&req->http_status);
+        } else
+#endif
+        {
         vm_info_t vms[VM_API_MAX_VMS];
         int count = fetch_vms_with_refresh_with_gate_held(vms, VM_API_MAX_VMS);
         if (count > 0) {
@@ -2381,11 +2406,18 @@ static void hatch_vm_run(void *arg) {
             if (!target) target = vm_find_default(vms, count);
             const char *token = NULL;
             if (target && vm_connect_params(target, req->vm_id, req->id_cap, &token)) {
+#if CONFIG_MUSE_ENABLED && CONFIG_SPIRAM
+                size_t token_bytes=strlen(token)+1;
+                req->vm_token=heap_caps_malloc(token_bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+                if(req->vm_token)memcpy(req->vm_token,token,token_bytes);
+#else
                 req->vm_token = strdup(token);
+#endif
                 strlcpy(req->vm_name, target->vm_name ? target->vm_name : "", req->name_cap);
                 req->ok = req->vm_token != NULL;
             }
             vm_list_free(vms, count);
+        }
         }
         operation_gate_give();
     }
@@ -2434,6 +2466,38 @@ bool app_hatch_vm_credentials(const char *want_vm, char *vm_id, size_t id_cap,
 #endif  // CONFIG_MUSE_ENABLED || CONFIG_HOMEHUB_VOICE
 
 #if CONFIG_MUSE_ENABLED
+#if CONFIG_MUSE_MODULE_LLM
+bool app_muse_wake_action(const char *op,const char *value) {
+    bool queued=muse_wake_auth_action(op,value);
+    if(queued && s_muse_joined)xSemaphoreGive(s_muse_joined);
+    return queued;
+}
+bool app_muse_wake_vm(const char *vm_id,int *http) {
+    if(http)*http=0;
+    muse_wake_access_status_t status;muse_wake_auth_status(&status);
+    if(!status.linked||!status.enabled||status.needs_signin||!vm_id||!*vm_id||strlen(vm_id)>127||!s_muse_joined)return false;
+    hatch_vm_request_t request={.want_vm=vm_id,.wake_only=true,.waiter=xTaskGetCurrentTaskHandle()};
+    hatch_vm_request_t *empty=NULL;
+    if(!atomic_compare_exchange_strong(&s_vm_lookup_pending,&empty,&request))return false;
+    xSemaphoreGive(s_muse_joined);ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+    if(http)*http=request.http_status;
+    return request.ok;
+}
+static bool muse_resolve_wake_owner(char *id,size_t capacity) {
+    vm_info_t vms[VM_API_MAX_VMS];int count=fetch_vms_with_refresh_with_gate_held(vms,VM_API_MAX_VMS);
+    if(count<=0)return false;
+    char preferred[256]={0};const vm_info_t *target=NULL;
+    if(config_get_str("vm_url",preferred,sizeof(preferred))&&preferred[0])target=vm_find_by_url(vms,count,preferred);
+    else target=vm_find_default(vms,count);
+    const char *token=NULL;bool ok=target&&vm_connect_params(target,id,capacity,&token);
+    vm_list_free(vms,count);return ok;
+}
+static void muse_process_wake_access(void) {
+    if(muse_wake_auth_pending()&&operation_gate_take(0,"Muse wake access")) {
+        muse_wake_auth_process(muse_resolve_wake_owner);operation_gate_give();
+    }
+}
+#endif
 void app_ble_companion_set(bool advertise) {
     if (advertise) start_ble_setup_server_if_needed();
     ble_server_set_companion_advertising(advertise);
@@ -2604,6 +2668,11 @@ void app_run(void) {
     }
 
     config_store_init();
+#if CONFIG_MUSE_ENABLED && CONFIG_MUSE_MODULE_LLM
+    muse_diagnostics_init();
+    muse_notifications_init();
+    muse_wake_auth_init();
+#endif
     wifi_known_init();
 
     identity_init();
@@ -2740,6 +2809,11 @@ void app_run(void) {
         config_erase_key("noise_host");
     }
 
+    bool local_boot=false;
+#if CONFIG_MUSE_ENABLED && CONFIG_MUSE_MODULE_LLM
+    local_boot=muse_offline_boot_selected();
+    if(local_boot){s_muse_napping=true;ESP_LOGI(TAG,"offline workspace: skipping boot Wi-Fi and Muse connection");}
+#endif
     bool skip_boot_scan = false;
     if (setup_complete && !CONFIG_HOMEHUB_WIFI_SSID[0]) {
         char hint_ssid[33] = {0};
@@ -2751,7 +2825,7 @@ void app_run(void) {
         }
     }
 
-    if (setup_complete) {
+    if (setup_complete && !local_boot) {
         if (!skip_boot_scan) {
             vTaskDelay(pdMS_TO_TICKS(500));
             int n = wifi_mgr_scan_and_cache();
@@ -2844,7 +2918,7 @@ void app_run(void) {
         ESP_LOGI(TAG, "found provisioned creds in NVS, reconnecting (first: %s)", wifi_ssid);
     }
 
-    if (wifi_ssid) {
+    if (wifi_ssid && !local_boot) {
         ui_set_status("wifi_connecting");
         led_status_set_state(LED_STATE_WIFI_CONNECTING);
         char joined[WIFI_KNOWN_SSID_MAX + 1] = {0};
@@ -2907,12 +2981,19 @@ void app_run(void) {
     stack_monitor_t stack = STACK_MONITOR_INIT;
     tunnel_stats_t prev_tun = {0};
     while (1) {
+#if CONFIG_MUSE_ENABLED && CONFIG_MUSE_MODULE_LLM
+        muse_diagnostics_poll();
+        muse_notifications_poll();
+#endif
         if (atomic_exchange_explicit(&s_setup_reset_pending, false,
                                      memory_order_acq_rel)) {
             reset_setup_from_control("deferred setup reset");
         }
 
 #if CONFIG_MUSE_ENABLED
+#if CONFIG_MUSE_MODULE_LLM
+        muse_process_wake_access();
+#endif
         muse_process_vm_lookup();
         muse_keep_vm_session();
 #endif

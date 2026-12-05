@@ -6,6 +6,7 @@
 #include <cstdlib>
 extern "C" {
 #include "muse_link.h"
+#include "muse_diagnostics.h"
 #include "muse_module_llm.h"
 #include "esp_timer.h"
 #include "esp_random.h"
@@ -25,6 +26,7 @@ static std::atomic<bool> running{false},cancelled{false};
 static std::atomic<int> state{0};
 static std::atomic<bool> section_mode{false},sections_complete{false};
 static std::atomic<unsigned> direct_failure{0};
+static std::atomic<bool> direct_mode{false};
 static uint32_t generation;
 static int selected_voice,selected_speed;
 static char job[25];
@@ -56,7 +58,12 @@ static void file_cb(void *context,int status,const uint8_t *data,size_t length,b
     portEXIT_CRITICAL(&lock);
 }
 static int read_file_once(const char *name,size_t offset,uint8_t *out,size_t cap,size_t &length,int64_t deadline=0){
-    length=0;if(!cap||cap>FILE_BATCH||stopped()||!muse_link_req_ready())return -1;
+    length=0;if(!cap||cap>FILE_BATCH||stopped())return -1;
+    if(!muse_link_req_ready()){muse_diag_record(MUSE_DIAG_FILE,muse_diag_job(job),-201,0,0);return -1;}
+    int64_t request_started=now();unsigned diagnostic_index=0;int diagnostic_resource=0;
+    if(sscanf(name,"part-%u",&diagnostic_index)==1)diagnostic_resource=(strstr(name,".mp3")?2000:1000)+(int)diagnostic_index;
+    else if(strstr(name,".mp3"))diagnostic_resource=3000;
+    else if(!strcmp(name,"plan.json"))diagnostic_resource=100;
     if(deadline&&now()>=deadline)return -1;
     char path[180],range[64];
     snprintf(path,sizeof(path),"/fs/raw/muse-storyteller/replies/%s/%s",job,name);
@@ -64,7 +71,7 @@ static int read_file_once(const char *name,size_t offset,uint8_t *out,size_t cap
     const char *headers[]={"Range",range,nullptr};
     portENTER_CRITICAL(&lock);file_reply={};file_reply.limit=cap;uint32_t token=++file_generation;portEXIT_CRITICAL(&lock);
     int64_t id=muse_link_req_open("GET",path,headers,true,file_cb,(void *)(uintptr_t)token);
-    if(!id)return -1;
+    if(!id){muse_diag_record(MUSE_DIAG_FILE,muse_diag_job(job),-202,0,0);return -1;}
     file_requests++;
     int64_t until=now()+10000000;
     if(deadline&&deadline<until)until=deadline;
@@ -79,6 +86,7 @@ static int read_file_once(const char *name,size_t offset,uint8_t *out,size_t cap
         if(deadline&&deadline<until)until=deadline;
         while(now()<until){portENTER_CRITICAL(&lock);done=file_reply.done;portEXIT_CRITICAL(&lock);if(done){break;}
         pause_ms(5);}
+        muse_diag_record(MUSE_DIAG_FILE,muse_diag_job(job),-203,diagnostic_resource,(int)((now()-request_started)/1000));
         // The next request has a new token; late callbacks cannot touch it.
         return -1;
     }
@@ -87,6 +95,8 @@ static int read_file_once(const char *name,size_t offset,uint8_t *out,size_t cap
     if(file_reply.overflow||file_reply.length>cap)status=-1;
     else{length=file_reply.length;if(length)memcpy(out,file_reply.data,length);}
     portEXIT_CRITICAL(&lock);
+    if((status>=400&&(status!=404||diagnostic_resource>=2000))||status<=0||now()-request_started>4000000)
+        muse_diag_record(MUSE_DIAG_FILE,muse_diag_job(job),status,diagnostic_resource,(int)((now()-request_started)/1000));
     return status;
 }
 static int read_file(const char *name,size_t offset,uint8_t *out,size_t cap,size_t &length){
@@ -178,6 +188,11 @@ static void reset_rpc_reply(const char *id,const char *owner){
     rpc_error=-1;rpc_waiting=true;rpc_done=rpc_ok=false;
     portEXIT_CRITICAL(&lock);
 }
+static int diagnostic_operation(const char *op){
+ const char *names[]={"series_begin","part_begin","chunk","part_end","part_offline","series_seal","series_status","begin","end","prefix","status","abort","series_abort"};
+ if(op){for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++)if(!strcmp(op,names[i]))return (int)i+1;}
+ return 0;
+}
 static bool rpc_once(cJSON *data,bool cleanup){
     portENTER_CRITICAL(&lock);rpc_error=-90;rpc_bad_frame=false;portEXIT_CRITICAL(&lock);
     char owner[9];muse_module_llm_session(owner);
@@ -185,6 +200,7 @@ static bool rpc_once(cJSON *data,bool cleanup){
     // Preserve the exact serialized payload through the UART parser. A valid
     // JSON frame alone cannot detect dropped characters inside a base64 string.
     const char *op=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(data,"op"));
+    int diagnostic_op=diagnostic_operation(op);
     int64_t timeout_us=op&&(!strcmp(op,"part_begin")||!strcmp(op,"part_end")||!strcmp(op,"series_status"))?4000000:10000000;
     char *payload=cJSON_PrintUnformatted(data);cJSON_Delete(data);char payload_hash[65];
     if(!payload || !hex_digest((const uint8_t *)payload,strlen(payload),payload_hash)){cJSON_free(payload);return false;}
@@ -216,6 +232,7 @@ static bool rpc_once(cJSON *data,bool cleanup){
         pause_ms(5);
     }
     portENTER_CRITICAL(&lock);rpc_waiting=false;portEXIT_CRITICAL(&lock);
+    if(!done||!ok)muse_diag_record(MUSE_DIAG_RPC,muse_diag_job(job),sent?(done?rpc_error:-204):-205,diagnostic_op,(int)(timeout_us/1000));
     return done&&ok;
 }
 static bool rpc_raw_body(const char *key,const uint8_t *raw,size_t decoded,size_t offset,const char *hash){
@@ -249,7 +266,9 @@ static bool rpc_raw_body(const char *key,const uint8_t *raw,size_t decoded,size_
         pause_ms(2);
     }
     profile_ack_us+=now()-ack_started;
-    portENTER_CRITICAL(&lock);rpc_waiting=false;portEXIT_CRITICAL(&lock);return done&&ok;
+    portENTER_CRITICAL(&lock);rpc_waiting=false;portEXIT_CRITICAL(&lock);
+    if(!done||!ok)muse_diag_record(MUSE_DIAG_RPC,muse_diag_job(job),sent?(done?rpc_error:-204):-205,3,(int)((now()-ack_started)/1000));
+    return done&&ok;
 }
 static bool rpc_raw_once(cJSON *data){
     const char *key=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(data,"key"));
@@ -286,6 +305,17 @@ static bool recover_transfer_frame(){
     portENTER_CRITICAL(&lock);progress.recoveries=direct_recoveries;portEXIT_CRITICAL(&lock);
     return true;
 }
+static bool rebind_direct_receiver(size_t offset,size_t bytes){
+    if(!direct_mode.load())return true;
+    cJSON *begin=cJSON_CreateObject();if(!begin)return false;
+    cJSON_AddStringToObject(begin,"op","begin");cJSON_AddStringToObject(begin,"key",job);cJSON_AddStringToObject(begin,"text",script);
+    if(!rpc_once(begin,false))return false;
+    portENTER_CRITICAL(&lock);size_t received=rpc_received;portEXIT_CRITICAL(&lock);
+    // A lost acknowledgement can mean either no write or one completed write.
+    // Rejoin the receiver before replaying that exact checked packet. Never
+    // append after a lost/reset prefix or accept an unexplained forward jump.
+    return received==offset||received==offset+bytes;
+}
 static bool rpc_binary_block(const uint8_t *raw,size_t bytes,size_t offset){
     char hash[65];
     if(!raw||!bytes||bytes>8192||offset+bytes>32*1024*1024||!hex_digest(raw,bytes,hash))return false;
@@ -298,6 +328,7 @@ static bool rpc_binary_block(const uint8_t *raw,size_t bytes,size_t offset){
         printf("@native_rpc {\"op\":\"chunk\",\"attempt\":%u,\"code\":%d,\"received\":%u,\"expected\":%u}\n",attempt+1,code,(unsigned)acknowledged,(unsigned)(offset+bytes));fflush(stdout);
         if(attempt<2&&recover_transfer_frame()){
             printf("@native_direct {\"event\":\"recovering_transfer\",\"attempt\":%u,\"offset\":%u}\n",direct_recoveries,(unsigned)offset);fflush(stdout);
+            if(!rebind_direct_receiver(offset,bytes))return false;
         }
         if(attempt<2)pause_ms(100*(attempt+1));
     }
@@ -412,6 +443,7 @@ static bool transfer_sections(const char *source_hash,size_t source_bytes,unsign
     for(unsigned i=0;i<prefix;i++)ready_words+=word_counts[i];
     total=prefix_bytes;buffered(total,0);
     portENTER_CRITICAL(&lock);progress.sections_ready=prefix;progress.words_ready=ready_words;progress.audio_ready_ms=(unsigned)(total/4);portEXIT_CRITICAL(&lock);
+    muse_diag_record(MUSE_DIAG_SECTION,muse_diag_job(job),0,(int)sections,(int)((now()-started_us)/1000));
     if(opening_ready){phase(4);state.store(1);}
     if(cached&&opening_ready){sections_complete.store(true);return true;}
     bool source_quiet=false;
@@ -467,6 +499,7 @@ static bool transfer_sections(const char *source_hash,size_t source_bytes,unsign
             printf("@native_section_wait {\"index\":%u,\"event\":\"deadline\",\"wait_ms\":%u}\n",index+1,(unsigned)((now()-wait.started)/1000));fflush(stdout);
         }
         if(use_offline){
+            muse_diag_record(MUSE_DIAG_FALLBACK,muse_diag_job(job),found?0:1,(int)index,(int)((now()-wait.started)/1000));
             section_detail(MUSE_NATIVE_SECTION_PIPER);
             static const char *speeds[]={"slow","normal","fast"};
             cJSON *request=operation("part_offline");cJSON_AddNumberToObject(request,"index",index);
@@ -663,6 +696,7 @@ struct SectionRetryBudget {
 };
 
 static void worker(void *){
+    muse_diag_record(MUSE_DIAG_VOICE_BEGIN,muse_diag_job(job),selected_voice,selected_speed,(int)strlen(script));
     file_requests=0;profile_wire_us=profile_ack_us=0;profile_packets=0;
     unsigned stage=0;bool retryable=true,ready=false;
     const int64_t legacy_recovery_deadline=now()+360000000;
@@ -671,6 +705,7 @@ static void worker(void *){
         if(attempt){
             portENTER_CRITICAL(&lock);if(attempt>progress.recoveries)progress.recoveries=attempt;portEXIT_CRITICAL(&lock);
             phase(7,stage+1);
+            muse_diag_record(MUSE_DIAG_RECOVERY,muse_diag_job(job),(int)attempt,(int)stage,(int)progress.sections_ready);
             printf("@native_recovery {\"attempt\":%u,\"stage\":%u}\n",attempt,stage);fflush(stdout);
             // Rejoin the existing paired Module session. Never reboot the
             // device or request synthesis again. A new begin discovers the
@@ -703,6 +738,8 @@ static void worker(void *){
             if(section_mode.load())rpc(operation("series_abort"),true);
         }
     }
+    muse_diag_record(MUSE_DIAG_VOICE_END,muse_diag_job(job),ready?0:stopped()?-1:-2,(int)stage,(int)((now()-started_us)/1000));
+    muse_diagnostics_flush();
     printf("@native_batch {\"ok\":%s,\"file_requests\":%u,\"packets\":%u,\"wire_ms\":%u,\"ack_ms\":%u,\"elapsed_ms\":%u}\n",ready?"true":"false",file_requests,profile_packets,(unsigned)(profile_wire_us/1000),(unsigned)(profile_ack_us/1000),(unsigned)((now()-started_us)/1000));fflush(stdout);
     running.store(false);vTaskDeleteWithCaps(nullptr);
 }
@@ -784,7 +821,7 @@ static bool direct_transfer(bool legacy){
     psa_hash_operation_t digest=PSA_HASH_OPERATION_INIT;
     bool okay=psa_hash_setup(&digest,PSA_ALG_SHA_256)==PSA_SUCCESS,finished=false;
     auto &block=direct_block;size_t offset=0;int status=0;
-    int64_t deadline=now()+360000000,first=0;
+    int64_t deadline=started_us+180000000,first=0,last_progress=now();
     phase(cached_bytes?7:2);buffered(cached_bytes,0);
     while(okay&&!stopped()&&now()<deadline){
         size_t count=0;bool failed=false;
@@ -795,6 +832,7 @@ static bool direct_transfer(bool legacy){
         portEXIT_CRITICAL(&lock);
         if(failed||(status&&!(status>=200&&status<300))){okay=false;break;}
         if(count){
+            last_progress=now();
             if(!first){first=now();printf("@native_direct {\"event\":\"first_audio\",\"ms\":%u}\n",(unsigned)((first-started_us)/1000));fflush(stdout);}
             if(offset+count>32*1024*1024||psa_hash_update(&digest,block,count)!=PSA_SUCCESS){direct_failure.store(24);okay=false;break;}
             if(offset<cached_bytes){
@@ -813,9 +851,12 @@ static bool direct_transfer(bool legacy){
                 continue;
             }
             if(!rpc_binary_block(block,count,offset)){direct_failure.store(23);okay=false;break;}
-            offset+=count;buffered(offset,0);
+            offset+=count;buffered(offset,0);last_progress=now();
         }else if(finished)break;
-        else{int64_t waiting=now();pause_ms(5);source_wait_us+=now()-waiting;}
+        else{
+            if(now()-last_progress>(first?15000000:60000000)){okay=false;break;}
+            int64_t waiting=now();pause_ms(5);source_wait_us+=now()-waiting;
+        }
     }
     portENTER_CRITICAL(&lock);++direct_token;portEXIT_CRITICAL(&lock);
     if(!finished||!okay||stopped())muse_link_req_cancel(request);
@@ -836,7 +877,9 @@ static bool direct_transfer(bool legacy){
 static bool native_direct_retryable(int status){return status!=400&&status!=401&&status!=403;}
 static void direct_worker(void *){
     bool ready=false;
-    for(unsigned attempt=0;attempt<2&&!stopped();attempt++){
+    // A changing native stream invalidates its retained prefix. One final
+    // clean attempt is useful; the whole preparation still has one deadline.
+    for(unsigned attempt=0;attempt<3&&!stopped()&&now()<started_us+180000000;attempt++){
         if(attempt){portENTER_CRITICAL(&lock);if(progress.recoveries<attempt)progress.recoveries=attempt;portEXIT_CRITICAL(&lock);phase(7);pause_ms(500);}
         ready=direct_transfer(false);
         portENTER_CRITICAL(&lock);int status=direct_status;portEXIT_CRITICAL(&lock);
@@ -850,7 +893,7 @@ static void direct_worker(void *){
 bool muse_native_voice_begin_message(const char *message,const char *text,uint32_t gen){
     if(!message||!*message||strlen(message)>=sizeof(direct_message)||!text||!*text||strlen(text)>=sizeof(script))return false;
     bool expected=false;if(!running.compare_exchange_strong(expected,true))return false;
-    generation=gen;section_mode.store(false);sections_complete.store(false);direct_recoveries=0;direct_resume_bytes=0;direct_failure.store(0);strlcpy(direct_message,message,sizeof(direct_message));strlcpy(script,text,sizeof(script));
+    generation=gen;direct_mode.store(true);section_mode.store(false);sections_complete.store(false);direct_recoveries=0;direct_resume_bytes=0;direct_failure.store(0);strlcpy(direct_message,message,sizeof(direct_message));strlcpy(script,text,sizeof(script));
     // Identity follows the immutable message and exact script, so Restart and
     // later boots can reuse its checked partial or complete local cache.
     if(!native_message_key(message,text,job)){running.store(false);return false;}
@@ -861,7 +904,7 @@ bool muse_native_voice_begin_message(const char *message,const char *text,uint32
 bool muse_native_voice_begin(const char *key,uint32_t gen,int voice,int speed){
     bool expected=false;if(!key||strlen(key)!=24||!running.compare_exchange_strong(expected,true))return false;
     for(const char *p=key;*p;p++)if(!((*p>='0'&&*p<='9')||(*p>='a'&&*p<='f'))){running.store(false);return false;}
-    generation=gen;section_mode.store(false);sections_complete.store(false);direct_recoveries=0;direct_resume_bytes=0;direct_failure.store(0);selected_voice=voice==1?1:0;selected_speed=speed>=0&&speed<=2?speed:1;strlcpy(job,key,sizeof(job));script[0]=0;cancelled.store(false);state.store(0);
+    generation=gen;direct_mode.store(false);section_mode.store(false);sections_complete.store(false);direct_recoveries=0;direct_resume_bytes=0;direct_failure.store(0);selected_voice=voice==1?1:0;selected_speed=speed>=0&&speed<=2?speed:1;strlcpy(job,key,sizeof(job));script[0]=0;cancelled.store(false);state.store(0);
     portENTER_CRITICAL(&lock);progress={};progress.phase=1;strlcpy(progress.job,key,sizeof(progress.job));started_us=now();answer_ready_us=0;portEXIT_CRITICAL(&lock);
     if(xTaskCreatePinnedToCoreWithCaps(worker,"muse_native",16384,nullptr,3,nullptr,tskNO_AFFINITY,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)!=pdPASS){running.store(false);state.store(-1);return false;}return true;
 }
@@ -871,6 +914,7 @@ int muse_native_voice_copy(uint32_t gen,char *text,size_t capacity,char key[25])
 }
 bool muse_native_voice_has_pending_sections(){return section_mode.load()&&!sections_complete.load();}
 void muse_native_voice_cancel(){cancelled.store(true);}
+void muse_native_voice_dismiss_failure(){if(state.load()<0){direct_failure.store(0);phase(0);state.store(0);}}
 
 bool muse_native_voice_rebind(uint32_t previous,uint32_t current){if(generation!=previous||cancelled.load()||state.load()<0)return false;generation=current;return true;}
 void muse_native_voice_status(muse_native_voice_status_t *out){if(!out)return;portENTER_CRITICAL(&lock);*out=progress;out->elapsed_ms=started_us?(unsigned)((now()-started_us)/1000):0;portEXIT_CRITICAL(&lock);out->active=running.load();}

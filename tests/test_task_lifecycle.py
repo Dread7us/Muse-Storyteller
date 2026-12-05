@@ -48,7 +48,7 @@ static cJSON *cJSON_GetArrayItem(cJSON *p,int i){return p&&i>=0&&i<(int)p->items
 static size_t strlcpy(char *out,const char *in,size_t cap){size_t n=strlen(in);if(cap){size_t k=n<cap-1?n:cap-1;memcpy(out,in,k);out[k]=0;}return n;}
 static size_t strlcat(char *out,const char *in,size_t cap){size_t n=strlen(out);return n+strlcpy(out+n,in,cap-n);}
 ''' + tracking + r'''
-struct msg_t {char id[80]{},tail[128]{},external_key[25]{};bool done=false,native_skip=false;size_t len=0;unsigned conversation_id=0,pcm_start=0,pcm_frames=0;int tts=TTS_NONE;};
+struct msg_t {char id[80]{},tail[128]{},external_key[25]{};bool done=false,native_skip=false,direct_fallback=false;int64_t direct_wait_started=0;size_t len=0;unsigned conversation_id=0,pcm_start=0,pcm_frames=0;int tts=TTS_NONE;};
 struct rejected_t {bool overflow=false;};
 static bool muse_chat_is_rejected(rejected_t*,const char*){return false;}
 static void muse_chat_reject(rejected_t*,const char*){}
@@ -64,6 +64,11 @@ static int voice_source=1;
 static int muse_settings_voice_source(){return voice_source;}
 static bool s_restart_wait=false,s_transport_pending=false,s_replaying=false,native_rebind_ok=false,sections_pending=false;
 static bool s_local_only=false,s_connected=true;
+static unsigned background_updates=0,own_replies=0;
+static bool call_busy=false;
+static bool muse_voice_call_busy(){return call_busy;}
+static void muse_notifications_receive(const cJSON*,bool foreground){if(!foreground)background_updates++;}
+static void muse_notifications_own_reply(const char*,const char*){own_replies++;}
 enum {MUSE_CHAT_WAIT_NONE,MUSE_CHAT_WAIT_ACCEPTED,MUSE_CHAT_WAIT_WORKING,MUSE_CHAT_WAIT_CHECKING,MUSE_CHAT_WAIT_RECONNECTING,K_CHAT_HISTORY,MUSE_HATCH_UNTESTED};
 static int s_chat_wait=MUSE_CHAT_WAIT_NONE;
 static int64_t s_auto_backoff_us=5000000,s_auto_next_us=0;
@@ -101,7 +106,7 @@ static void drain_out(){}
 static void append_text(msg_t &m,const char *text){m.len+=strlen(text);strlcat(s_turn.texts+(&m-s_turn.msgs)*TEXT_MAX,text,TEXT_MAX);strlcat(m.tail,text,sizeof(m.tail));}
 static void show_reply_start(const msg_t&){}
 ''' + binding + final + done + events + history + reconnect + voice_selection + restart + check + '\nstatic void drain(int playback){\n'+drain+'\n}\n'+r'''
-static void reset(){s_turn=turn_t{};memset(text_storage,0,sizeof(text_storage));s_turn.texts=text_storage;clock_us=0;failure.clear();completed=false;conversations=cancels=0;s_pending_reply_msg=-1;s_last_seq=0;s_gen=1;native_rebind_ok=false;sections_pending=false;s_can_restart=false;s_restart_wait=false;s_transport_pending=false;s_replaying=false;rebound_previous=rebound_current=0;}
+static void reset(){background_updates=own_replies=0;call_busy=false;s_turn=turn_t{};memset(text_storage,0,sizeof(text_storage));s_turn.texts=text_storage;clock_us=0;failure.clear();completed=false;conversations=cancels=0;s_pending_reply_msg=-1;s_last_seq=0;s_gen=1;native_rebind_ok=false;sections_pending=false;s_can_restart=false;s_restart_wait=false;s_transport_pending=false;s_replaying=false;rebound_previous=rebound_current=0;}
 static void incoming(const char *kind,int seq,const char *id,const char *text){auto *line=object(),*p=object(),*n=object();n->type=3;n->valuedouble=seq;line->fields["seq"]=n;line->fields["type"]=str("event");line->fields["event"]=str(kind);line->fields["payload"]=p;p->fields["message_id"]=str(id);p->fields["display_text"]=str(text);p->fields["text"]=str(text);on_event(line);}
 static void ack(){strcpy(text_storage,"I am working.");s_turn.msgs[0].done=true;s_turn.msgs[0].len=strlen(text_storage);s_turn.msgs[0].tts=TTS_FINISHED;}
 static void work(bool task,const char *id,const char *status,const char *activity=nullptr,bool linked=false){task_progress_update(s_turn.task_progress,task,id,status,activity,linked);s_turn.agent_busy=task_progress_busy(s_turn.task_progress);}
@@ -173,6 +178,10 @@ int main(int argc,char **argv){assert(argc==2);std::string c=argv[1];reset();
    assert(!s_turn.nmsgs);
    assert(recover_saved_reply(saved_reply("our-request")));
  }
+ else if(c=="idle_update"){s_turn.phase=P_IDLE;incoming("message.assistant",10,"reminder","The reminder is due.");assert(background_updates==1&&!conversations&&s_turn.phase==P_IDLE);}
+ else if(c=="foreign_update"){accepted_turn();auto *line=object(),*p=object();line->fields["type"]=str("event");line->fields["event"]=str("message.assistant");line->fields["payload"]=p;p->fields["reply_to_message_id"]=str("different-request");p->fields["message_id"]=str("reminder");p->fields["display_text"]=str("Reminder.");on_event(line);assert(background_updates==1&&!conversations&&!s_turn.nmsgs);}
+ else if(c=="foreground_no_alert"){s_turn.nmsgs=0;incoming("message.assistant",10,"our-reply","Our answer.");assert(!background_updates&&own_replies==1&&conversations==1);}
+ else if(c=="call_no_alert"){call_busy=true;s_turn.phase=P_IDLE;incoming("message.assistant",10,"live-reply","Live answer.");assert(background_updates==1&&!conversations);}
  else assert(false);
 }
 '''
@@ -217,3 +226,8 @@ class TaskLifecycle(unittest.TestCase):
     def test_unconfirmed_send_has_a_distinct_deadline(self):self.run_case('unconfirmed')
     def test_saved_reply_requires_correlation_and_is_deduplicated(self):self.run_case('saved_reply')
     def test_reconnection_only_reads_the_saved_result(self):self.run_case('reconnect')
+
+    def test_idle_update_reaches_the_inbox_without_starting_a_turn(self):self.run_case('idle_update')
+    def test_unrelated_parent_is_delivered_without_hijacking_the_active_question(self):self.run_case('foreign_update')
+    def test_foreground_reply_is_remembered_without_duplicate_alert(self):self.run_case('foreground_no_alert')
+    def test_updates_received_during_live_are_not_bound_to_a_foreground_turn(self):self.run_case('call_no_alert')

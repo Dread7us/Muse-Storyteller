@@ -142,6 +142,16 @@ class MicroSDTests(unittest.TestCase):
         self.assertEqual(list((self.card.root / 'Muse Exports').iterdir()), [])
         self.assertEqual((self.recording / 'audio-000001.wav.gz').read_bytes(), b'example audio')
 
+    def test_transcription_export_retains_each_copy_and_language_metadata(self):
+        names=('english.txt','polished.txt','languages.jsonl','polish.json')
+        for name in names:(self.recording/name).write_text('synthetic '+name)
+        (self.recording/'polish-pending.json').write_text('private resume checkpoint')
+        self.action('mount');self.action('export',name='transcripts',token=self.recording.name)
+        target,=(self.card.root/'Muse Exports').iterdir()
+        copied=target/'Recordings'/self.recording.name
+        for name in names:self.assertEqual((copied/name).read_bytes(),(self.recording/name).read_bytes())
+        self.assertFalse((copied/'polish-pending.json').exists())
+
     def test_selected_transcript_export_and_active_capture_excluded(self):
         self.action('mount')
         self.action('export', name='transcripts', token=self.recording.name)

@@ -15,12 +15,15 @@
  */
 
 #include "muse_settings_ui.h"
-#include "storyteller_weather_config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <ctype.h>
+#include <stdatomic.h>
+#include "muse_offline_notes_text.h"
+#include "esp_heap_caps.h"
 
 #include "esp_app_desc.h"
 #include "esp_mac.h"
@@ -38,6 +41,7 @@
 #include "muse_storyteller_version.h"
 #include "muse_state.h"
 #include "muse_text.h"
+#include "muse_text_entry_layout.h"
 #include "muse_ui.h"
 #include "muse_voice.h"
 #include "muse_wifi.h"
@@ -45,7 +49,14 @@
 #if CONFIG_MUSE_MODULE_LLM
 #include "muse_module_llm.h"
 #include "muse_startup.h"
+#include "muse_story.h"
+#include "muse_story_graphics.h"
+#include "muse_live.h"
 #include "muse_memory.h"
+#include "muse_notifications.h"
+#include "muse_rich_text.h"
+#include "esp_attr.h"
+#include <time.h>
 #define HAS_MODULE_SPEAKER true
 #else
 #define HAS_MODULE_SPEAKER false
@@ -73,9 +84,19 @@ typedef void (*text_done_cb_t)(const char *text);
 
 /* The screen size the text page is scaled to (see text_px). */
 static int s_text_scale = 466;
+static bool s_text_compact;
 static lv_obj_t *s_tile;
 static lv_obj_t *s_current;
-static lv_obj_t *s_home, *s_wifi, *s_hatch, *s_ble, *s_sound, *s_sleep, *s_battery, *s_power, *s_text, *s_weather, *s_commands, *s_startup;
+#if CONFIG_MUSE_MODULE_LLM
+static lv_obj_t *s_wake_page,*s_wake_entry_value;
+static void on_open_transcribe(lv_event_t *e){(void)e;muse_ui_open_transcribe();}
+static lv_obj_t *s_home_transcribe;
+static lv_obj_t *s_offline_page,*s_offline_menu,*s_local_page,*s_local_menu,*s_home_offline;
+static atomic_bool s_offline_active;
+static atomic_uint s_offline_keys;
+static bool offline_back(void);
+#endif
+static lv_obj_t *s_home, *s_wifi, *s_hatch, *s_ble, *s_sound, *s_sleep, *s_battery, *s_power, *s_text, *s_weather, *s_commands, *s_startup, *s_story_page;
 
 /*
  * Only home is kept. A sub-page is built when it opens and deleted on the way
@@ -92,8 +113,14 @@ static const page_t SOUND,WEATHER,COMMANDS;
 static lv_obj_t *s_recorder_page,*s_recorder_list,*s_rec_status,*s_rec_note,*s_rec_start,*s_rec_stop,*s_rec_continue,*s_rec_read,*s_rec_audio_row,*s_rec_audio_sw,*s_rec_text,*s_rec_page_label,*s_rec_prevpage,*s_rec_nextpage,*s_rec_older,*s_rec_newer,*s_rec_original_button,*s_rec_nav,*s_rec_sleep_sw,*s_home_recorder;
 static bool s_rec_audio_choice=true,s_rec_reading,s_rec_scroll_pending,s_rec_original;
 static int64_t s_rec_poll_at;
-static const page_t RECORDER,STARTUP,SD;
+static const page_t RECORDER,STARTUP,SD,OFFLINE;
 static lv_obj_t *s_startup_sw,*s_home_startup;
+static lv_obj_t *s_updates_page,*s_updates_detail,*s_updates_items,*s_updates_status,*s_updates_count,*s_updates_warning,*s_home_updates,*s_update_body,*s_update_detail_note;
+static uint32_t s_updates_drawn=UINT32_MAX,s_update_detail_version=UINT32_MAX;
+static unsigned s_update_slot;static char s_update_key[33];
+EXT_RAM_BSS_ATTR static muse_notifications_view_t s_updates_view;
+static void tick_updates(void);
+static lv_obj_t *s_live_page,*s_live_status,*s_live_caption,*s_live_start,*s_live_start_label,*s_live_interrupt;
 static void build_recorder_page(lv_obj_t *tile);
 static void tick_recorder(void);
 static lv_obj_t *s_rec_progress,*s_rec_progress_text;
@@ -154,7 +181,8 @@ static lv_obj_t *s_batt_status, *s_batt_level, *s_batt_drain, *s_batt_full, *s_b
 static int64_t s_batt_shown_us;
 
 /* Text entry page. */
-static lv_obj_t *s_text_title, *s_text_ta;
+static lv_obj_t *s_text_title, *s_text_ta, *s_text_verify;
+static atomic_uint s_signin_awake_since;
 static lv_obj_t *s_text_kp;                 /* a screen under 2" */
 static lv_obj_t *s_text_kb, *s_text_show;   /* a bigger one */
 static text_done_cb_t s_text_done;
@@ -299,17 +327,27 @@ static lv_obj_t *row(lv_obj_t *list, const char *icon, const char *text, lv_obj_
                      lv_event_cb_t cb, void *user)
 {
     lv_obj_t *c = card(list, cb != NULL);
-    if (icon) {
-        label(c, &lv_font_montserrat_20, COLOR_ACCENT, icon);
-    }
-    lv_obj_t *t = label(c, &lv_font_montserrat_20, COLOR_TEXT, text);
-    lv_obj_set_flex_grow(t, 1);
-    lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
-    if (value_out) {
-        lv_obj_t *v = label(c, &lv_font_montserrat_16, COLOR_DIM, "");
-        lv_obj_set_style_max_width(v, 130, 0);
-        lv_label_set_long_mode(v, LV_LABEL_LONG_MODE_DOTS);
-        *value_out = v;
+    const bool compact=!muse_board->round&&(muse_board->height<=240||muse_board->width<LIST_W);
+    if(compact){
+        lv_obj_set_style_pad_hor(c,12,0);lv_obj_set_style_pad_column(c,8,0);
+        if(icon){lv_obj_t *glyph=label(c,&lv_font_montserrat_20,COLOR_ACCENT,icon);lv_obj_set_width(glyph,20);}
+        lv_obj_t *title=label(c,&lv_font_montserrat_16,COLOR_TEXT,text);
+        lv_obj_set_size(title,1,lv_font_montserrat_16.line_height);lv_obj_set_flex_grow(title,1);
+        lv_label_set_long_mode(title,LV_LABEL_LONG_MODE_DOTS);
+        if(value_out){
+            lv_point_t measured;lv_text_get_size(&measured,text,&lv_font_montserrat_16,0,0,LV_COORD_MAX,LV_TEXT_FLAG_NONE);
+            int available=muse_board->width-16-24-(icon?28:0)-8;
+            int limit=LV_MAX(36,LV_MIN(140,available-measured.x));
+            lv_obj_t *value=label(c,&lv_font_montserrat_14,COLOR_DIM,"");
+            lv_obj_set_size(value,LV_SIZE_CONTENT,lv_font_montserrat_14.line_height);
+            lv_obj_set_style_max_width(value,limit,0);lv_obj_set_style_text_align(value,LV_TEXT_ALIGN_RIGHT,0);
+            lv_label_set_long_mode(value,LV_LABEL_LONG_MODE_DOTS);*value_out=value;
+        }
+    }else{
+        if(icon)label(c,&lv_font_montserrat_20,COLOR_ACCENT,icon);
+        lv_obj_t *title=label(c,&lv_font_montserrat_20,COLOR_TEXT,text);lv_obj_set_flex_grow(title,1);
+        lv_obj_set_height(title,lv_font_montserrat_20.line_height);lv_label_set_long_mode(title,LV_LABEL_LONG_MODE_DOTS);
+        if(value_out){lv_obj_t *value=label(c,&lv_font_montserrat_16,COLOR_DIM,"");lv_obj_set_style_max_width(value,130,0);lv_obj_set_height(value,lv_font_montserrat_16.line_height);lv_label_set_long_mode(value,LV_LABEL_LONG_MODE_DOTS);*value_out=value;}
     }
     if (cb) {
         lv_obj_add_event_cb(c, cb, LV_EVENT_CLICKED, user);
@@ -408,15 +446,23 @@ static lv_obj_t *info_row(lv_obj_t *list, const char *text)
 
 static void drop(lv_obj_t *p)
 {
-    lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text, &s_weather, &s_commands, &s_startup };
+    lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text, &s_weather, &s_commands, &s_startup, &s_story_page };
     for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
         if (*pages[i] == p) {
             *pages[i] = NULL;
         }
     }
 #if CONFIG_MUSE_MODULE_LLM
+    if(p==s_updates_page)s_updates_page=NULL;
+    if(p==s_updates_detail)s_updates_detail=NULL;
+    if(p==s_live_page){s_live_page=NULL;s_live_status=s_live_caption=s_live_start=s_live_start_label=s_live_interrupt=NULL;}
     if(p==s_recorder_page)s_recorder_page=NULL;
     if(p==s_sd_page)s_sd_page=NULL;
+    if(p==s_wake_page)s_wake_page=NULL;
+    if(p==s_offline_page)s_offline_page=NULL;
+    if(p==s_offline_menu)s_offline_menu=NULL;
+    if(p==s_local_page)s_local_page=NULL;
+    if(p==s_local_menu)s_local_menu=NULL;
 #endif
     lv_obj_delete_async(p);   /* we may be in one of its own events */
 }
@@ -424,6 +470,9 @@ static void drop(lv_obj_t *p)
 static void show(lv_obj_t *p)
 {
     lv_obj_t *prev = s_current;
+#if CONFIG_MUSE_MODULE_LLM
+    /* Live conversation now has persistent End/Interrupt controls on home and settings. */
+#endif
     if (prev == p) {
         return;
     }
@@ -449,9 +498,16 @@ static void close_text(void);
 
 static void go_back(void)
 {
+#if CONFIG_MUSE_MODULE_LLM
+    if(s_current!=s_text && offline_back())return;
+#endif
     if (s_current == s_text) {
         close_text();
 #if CONFIG_MUSE_MODULE_LLM
+    } else if(s_current==s_updates_detail && s_updates_page){
+        lv_obj_t *old=s_updates_detail;show(s_updates_page);drop(old);
+    } else if(s_current==s_wake_page){
+        muse_settings_ui_open_muse();
     } else if(s_current==s_sd_page && s_sd_back_to_recorder && s_recorder_page){
         lv_obj_t *closing=s_sd_page;
         show(s_recorder_page);drop(closing);s_last_route=&RECORDER;
@@ -473,6 +529,9 @@ static void on_nav(lv_event_t *e)
     muse_settings_ui_tick(true);   /* fill it in now, not at the next tick */
 }
 
+#if CONFIG_MUSE_MODULE_LLM
+#include "muse_notifications_ui.inc"
+#endif
 /* ---------- text entry ---------- */
 
 /* Laid out for a 466 px screen; a smaller round one scales it about its centre. */
@@ -495,8 +554,12 @@ static void close_text(void)
 static void on_text_ready(lv_event_t *e)
 {
     (void)e;
+    /* READY and the explicit button can arrive in the same event cycle. */
+    if(!s_text || s_current!=s_text)return;
     text_done_cb_t done = s_text_done;
     char *text = strdup(lv_textarea_get_text(s_text_ta));
+    if(!text)return; /* Keep the field visible if allocation fails. */
+    s_text_done=NULL;
     close_text();
     if (done && text) {
         done(text);
@@ -525,9 +588,11 @@ static void on_text_show(lv_event_t *e)
 static void fit_show_button(bool password)
 {
     int w = text_px(300), show_w = 70, gap = 8;
+    int y=text_y(76);
+    if(s_text_compact){muse_text_entry_layout_t r=muse_text_entry_layout(muse_board->width,muse_board->height);w=r.field_w;show_w=r.show_w;y=r.field_y;}
     lv_obj_set_width(s_text_ta, password ? w - show_w - gap : w);
-    lv_obj_align(s_text_ta, LV_ALIGN_TOP_MID, password ? -(show_w + gap) / 2 : 0, text_y(76));
-    lv_obj_align(s_text_show, LV_ALIGN_TOP_MID, (w - show_w) / 2, text_y(76));
+    lv_obj_align(s_text_ta, LV_ALIGN_TOP_MID, password ? -(show_w + gap) / 2 : 0, y);
+    lv_obj_align(s_text_show, LV_ALIGN_TOP_MID, (w - show_w) / 2, y);
     lv_label_set_text(lv_obj_get_child(s_text_show, 0), "Show");
     if (password) {
         lv_obj_remove_flag(s_text_show, LV_OBJ_FLAG_HIDDEN);
@@ -541,6 +606,7 @@ static void build_keyboard(void)
     s_text_show = lv_button_create(s_text);
     lv_obj_remove_style_all(s_text_show);
     lv_obj_set_size(s_text_show, 70, text_px(48));
+    if(s_text_compact){muse_text_entry_layout_t r=muse_text_entry_layout(muse_board->width,muse_board->height);lv_obj_set_size(s_text_show,r.show_w,r.field_h);}
     lv_obj_set_style_radius(s_text_show, 14, 0);
     lv_obj_set_style_bg_opa(s_text_show, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(s_text_show, lv_color_hex(COLOR_CARD), 0);
@@ -550,7 +616,10 @@ static void build_keyboard(void)
     /* Inside the circle, or across the rest of the screen. */
     s_text_kb = lv_keyboard_create(s_text);
     int y = text_y(136);
-    if (muse_board->round) {
+    if(s_text_compact){
+        muse_text_entry_layout_t r=muse_text_entry_layout(muse_board->width,muse_board->height);
+        y=r.keyboard_y;lv_obj_set_size(s_text_kb,muse_board->width-16,r.keyboard_h);
+    } else if (muse_board->round) {
         lv_obj_set_size(s_text_kb, text_px(384), text_px(206));
     } else {
         int w = muse_board->width - 16;
@@ -561,7 +630,7 @@ static void build_keyboard(void)
     lv_obj_set_style_bg_opa(s_text_kb, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_all(s_text_kb, 2, 0);
     lv_obj_set_style_pad_gap(s_text_kb, 4, 0);
-    lv_obj_set_style_text_font(s_text_kb, &lv_font_montserrat_20, LV_PART_ITEMS);
+    lv_obj_set_style_text_font(s_text_kb, s_text_compact?&lv_font_montserrat_16:&lv_font_montserrat_20, LV_PART_ITEMS);
     lv_obj_set_style_bg_color(s_text_kb, lv_color_hex(COLOR_CARD), LV_PART_ITEMS);
     lv_obj_set_style_text_color(s_text_kb, lv_color_hex(COLOR_TEXT), LV_PART_ITEMS);
     lv_obj_set_style_radius(s_text_kb, 8, LV_PART_ITEMS);
@@ -574,6 +643,7 @@ static void build_keyboard(void)
 
 static void build_text_page(lv_obj_t *tile)
 {
+    s_text_compact=muse_board->diagonal_in>=2.0f && muse_text_entry_compact(muse_board->width,muse_board->height,muse_board->round);
     s_text = lv_obj_create(tile);
     lv_obj_remove_style_all(s_text);
     lv_obj_set_size(s_text, lv_pct(100), lv_pct(100));
@@ -588,9 +658,24 @@ static void build_text_page(lv_obj_t *tile)
     lv_obj_set_style_text_align(s_text_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_text_title, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_align(s_text_title, LV_ALIGN_TOP_MID, 0, 40);
+    if(s_text_compact){
+        lv_obj_set_size(back,44,40);lv_obj_align(back,LV_ALIGN_TOP_LEFT,0,0);
+        lv_obj_set_width(s_text_title,muse_board->width-104);
+        lv_obj_set_style_text_font(s_text_title,&lv_font_montserrat_16,0);
+        lv_obj_align(s_text_title,LV_ALIGN_TOP_MID,0,8);
+    }
+    s_text_verify=lv_button_create(s_text);
+    lv_obj_set_size(s_text_verify,72,36);
+    lv_obj_align(s_text_verify,LV_ALIGN_TOP_RIGHT,-6,2);
+    lv_obj_set_style_bg_color(s_text_verify,lv_color_hex(COLOR_ACCENT),0);
+    lv_obj_set_style_radius(s_text_verify,10,0);
+    lv_obj_center(label(s_text_verify,&lv_font_montserrat_16,COLOR_TEXT,"Verify"));
+    lv_obj_add_event_cb(s_text_verify,on_text_ready,LV_EVENT_CLICKED,NULL);
+    lv_obj_add_flag(s_text_verify,LV_OBJ_FLAG_HIDDEN);
 
     const lv_font_t *font = &lv_font_montserrat_20;
     int h = text_px(48), border = 2;
+    if(s_text_compact)h=muse_text_entry_layout(muse_board->width,muse_board->height).field_h;
     int pad = (h - 2 * border - lv_font_get_line_height(font)) / 2;
     s_text_ta = lv_textarea_create(s_text);
     lv_textarea_set_one_line(s_text_ta, true);
@@ -612,6 +697,7 @@ static void build_text_page(lv_obj_t *tile)
         lv_obj_set_style_anim_duration(s_text_ta, 0, LV_PART_CURSOR);
     }
     lv_obj_align(s_text_ta, LV_ALIGN_TOP_MID, 0, text_y(76));
+    if(s_text_compact){muse_text_entry_layout_t r=muse_text_entry_layout(muse_board->width,muse_board->height);lv_obj_set_width(s_text_ta,r.field_w);lv_obj_align(s_text_ta,LV_ALIGN_TOP_MID,0,r.field_y);}
 
     /* A full keyboard's keys are too small to hit on a screen under 2". */
     if (muse_board->diagonal_in >= 2.0f) {
@@ -648,6 +734,7 @@ static void open_text(const char *title, const char *initial, bool password, int
         build_text_page(s_tile);
     }
     set_text(s_text_title, title);
+    lv_obj_add_flag(s_text_verify,LV_OBJ_FLAG_HIDDEN);
     lv_textarea_set_max_length(s_text_ta, max_len);
     lv_textarea_set_password_mode(s_text_ta, password);
     lv_textarea_set_text(s_text_ta, initial ? initial : "");
@@ -664,6 +751,21 @@ static void open_text(const char *title, const char *initial, bool password, int
 }
 
 /* ---------- Wi-Fi ---------- */
+
+#if LV_USE_SNAPSHOT
+void muse_settings_ui_bench_text(int variant){
+    if(variant==0){if(s_current==s_text)close_text();return;}
+    lv_obj_t *back=s_hatch?s_hatch:s_home;
+    if(variant==1)open_text("Muse sign-in account","",false,254,"Email or phone number",NULL,back);
+    else if(variant==2){open_text("Muse verification code","",true,10,"Code from your email",NULL,back);if(s_text_kb)lv_keyboard_set_mode(s_text_kb,LV_KEYBOARD_MODE_NUMBER);}
+    else if(variant==3)open_text("Other network","",false,MUSE_SSID_MAX,"Network name",NULL,back);
+    else if(variant==4)open_text("Wi-Fi password","",true,MUSE_PASS_MAX,"Password",NULL,back);
+    if(s_current!=s_text)return;
+    lv_obj_update_layout(s_text);
+    lv_area_t field,kb;lv_obj_get_coords(s_text_ta,&field);lv_obj_get_coords(s_text_kb?s_text_kb:s_text_kp,&kb);
+    printf("@text_entry {\"variant\":%d,\"field_top\":%d,\"field_bottom\":%d,\"field_left\":%d,\"field_right\":%d,\"keyboard_top\":%d,\"keyboard_bottom\":%d,\"masked\":%s}\n",variant,(int)field.y1,(int)field.y2,(int)field.x1,(int)field.x2,(int)kb.y1,(int)kb.y2,lv_textarea_get_password_mode(s_text_ta)?"true":"false");fflush(stdout);
+}
+#endif
 
 static void on_wifi_sw(lv_event_t *e)
 {
@@ -894,6 +996,179 @@ static void tick_wifi(void)
 
 /* ---------- Hatch ---------- */
 
+#if CONFIG_MUSE_MODULE_LLM
+static lv_obj_t *s_wake_heading,*s_wake_note,*s_wake_contact,*s_wake_send,*s_wake_send_label,*s_wake_code,*s_wake_sw,*s_wake_clear,*s_wake_clear_label,*s_wake_history;
+static int64_t s_wake_clear_armed;
+static char s_wake_form_error[96];
+/* One bounded PSRAM snapshot, owned only by the LVGL task. */
+static muse_wake_access_status_t *s_wake_view;
+static muse_wake_access_status_t *wake_view(void){
+    if(!s_wake_view)s_wake_view=heap_caps_calloc(1,sizeof(*s_wake_view),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(s_wake_view)muse_link_wake_status(s_wake_view);
+    return s_wake_view;
+}
+static void wake_queued(const char *kind,bool queued){
+    snprintf(s_wake_form_error,sizeof(s_wake_form_error),"%s",queued?"":"Not submitted. Wait, then try again.");
+    printf("@wake_submission {\"kind\":\"%s\",\"queued\":%s}\n",kind,queued?"true":"false");fflush(stdout);
+}
+static lv_obj_t *s_wake_accounts,*s_wake_choose;
+static char s_wake_options[405];
+static bool s_wake_code_shown;
+static bool s_wake_showing_accounts;
+static void on_wake_contact_done(const char *text){wake_queued("account",muse_link_wake_action("contact",text));}
+static void on_wake_contact(lv_event_t *e){
+    (void)e;muse_wake_access_status_t *st=wake_view();if(!st)return;
+    open_text("Muse sign-in account",st->contact,false,254,"Email or phone number",on_wake_contact_done,s_wake_page);
+}
+static void on_wake_send(lv_event_t *e){
+    (void)e;muse_wake_access_status_t *st=wake_view();if(!st)return;
+    if(!st->contact[0]){on_wake_contact(e);return;}
+    bool queued=muse_link_wake_action("send",st->contact);
+    if(queued)atomic_store(&s_signin_awake_since,lv_tick_get()|1u);
+    wake_queued("send",queued);
+}
+static void on_wake_code_done(const char *text){
+    char code[11]={0};size_t n=0;bool valid=true;
+    for(const unsigned char *p=(const unsigned char *)text;*p;p++){
+        if(isspace(*p)||*p=='-')continue;
+        if(!isdigit(*p)||n>=10){valid=false;break;}code[n++]=(char)*p;
+    }
+    if(valid&&n>=4)wake_queued("code",muse_link_wake_action("code",code));
+    else {snprintf(s_wake_form_error,sizeof(s_wake_form_error),"Code not submitted. Enter the digits only.");printf("@wake_submission {\"kind\":\"code\",\"queued\":false}\n");fflush(stdout);}
+    volatile char *v=code;for(size_t i=0;i<sizeof(code);i++)v[i]=0;
+}
+static void on_wake_factor_done(const char *text){
+    char code[17]={0};size_t n=0;bool valid=true;
+    for(const unsigned char *p=(const unsigned char *)text;*p;p++){
+        if(isspace(*p)||*p=='-')continue;
+        if(!isdigit(*p)||n>=16){valid=false;break;}code[n++]=(char)*p;
+    }
+    muse_wake_access_status_t *st=wake_view();
+    unsigned length=st&&st->factor_selected<5?st->factor_lengths[st->factor_selected]:0;
+    if(valid&&st&&st->needs_factor&&st->factor_ready&&n==length&&n>=4)wake_queued("factorcode",muse_link_wake_action("factorcode",code));
+    else {snprintf(s_wake_form_error,sizeof(s_wake_form_error),"Security code not submitted. Enter all %u digits.",length);printf("@wake_submission {\"kind\":\"factorcode\",\"queued\":false}\n");fflush(stdout);}
+    volatile char *v=code;for(size_t i=0;i<sizeof(code);i++)v[i]=0;
+}
+static void on_wake_choose(lv_event_t *e){
+    (void)e;muse_wake_access_status_t *st=wake_view();if(!st)return;
+    char selected[2]={(char)('0'+lv_dropdown_get_selected(s_wake_accounts)),0};
+    const char *op=st->needs_factor?"factor":"select";
+    wake_queued(op,muse_link_wake_action(op,selected));
+    atomic_store(&s_signin_awake_since,lv_tick_get()|1u);
+}
+static void on_wake_code(lv_event_t *e){
+    (void)e;muse_wake_access_status_t *st=wake_view();bool factor=st&&st->needs_factor;
+    if(factor&&!st->factor_ready)return;
+    bool sms=factor&&st->factor_selected<5&&st->factor_sms[st->factor_selected];
+    open_text(factor?(sms?"SMS code":"App code"):"Email code","",true,factor?16:10,factor?(sms?"From the text message":"From authenticator app"):"From your Muse email",factor?on_wake_factor_done:on_wake_code_done,s_wake_page);
+    if(s_text_kb)lv_keyboard_set_mode(s_text_kb,LV_KEYBOARD_MODE_NUMBER);
+    if(s_text_compact){
+        lv_obj_set_width(s_text_title,muse_board->width-164);
+        lv_obj_align(s_text_title,LV_ALIGN_TOP_MID,-14,8);
+    }
+    lv_obj_remove_flag(s_text_verify,LV_OBJ_FLAG_HIDDEN);
+    atomic_store(&s_signin_awake_since,lv_tick_get()|1u);
+}
+static void on_wake_sw(lv_event_t *e){
+    (void)e;muse_link_wake_action("enable",lv_obj_has_state(s_wake_sw,LV_STATE_CHECKED)?"1":"0");
+}
+static void on_wake_clear(lv_event_t *e){
+    (void)e;int64_t now=esp_timer_get_time();
+    if(s_wake_clear_armed&&now-s_wake_clear_armed<5000000){muse_link_wake_action("clear","");s_wake_clear_armed=0;}
+    else {s_wake_clear_armed=now;set_text(s_wake_clear_label,"Tap again to remove wake access");}
+}
+static void build_wake_access(lv_obj_t *tile){
+    lv_obj_t *list;s_wake_page=page(tile,"MUSE SIGN-IN",true,&list);
+    s_wake_heading=note(list,"1 / 3   SEND CODE");
+    s_wake_note=note(list,"");
+    s_wake_accounts=lv_dropdown_create(list);lv_obj_set_width(s_wake_accounts,lv_pct(100));
+    lv_dropdown_set_options(s_wake_accounts,"Muse account");
+    s_wake_choose=button(list,"Continue with this account",COLOR_OK,on_wake_choose,NULL);
+    s_wake_code=button(list,"Enter verification code",COLOR_OK,on_wake_code,NULL);
+    s_wake_send=button(list,"Send verification code",COLOR_ACCENT,on_wake_send,&s_wake_send_label);
+    row(list,LV_SYMBOL_EDIT,"Account",&s_wake_contact,on_wake_contact,NULL);
+    s_wake_sw=switch_row(list,"Automatic wake",true,on_wake_sw);
+    s_wake_history=note(list,"");
+    s_wake_clear=button(list,"Remove wake access",COLOR_DANGER,on_wake_clear,&s_wake_clear_label);
+    s_wake_options[0]=0;s_wake_showing_accounts=false;s_wake_code_shown=false;s_wake_clear_armed=0;s_wake_form_error[0]=0;
+    note(list,"Enter the emailed code here, never in SDK token. Access stays on this device and renews over Wi-Fi.");
+}
+static void tick_wake_access(void){
+    muse_wake_access_status_t *st=wake_view();if(!st)return;
+    set_text(s_wake_heading,st->busy?"SIGNING IN...":st->linked&&!st->needs_signin?"WAKE ACCESS: LINKED":st->needs_factor?(st->factor_ready?(st->factor_sms[st->factor_selected]?"3 / 3   SMS CODE":"3 / 3   APP CODE"):"3 / 3   TWO-FACTOR"):st->needs_account?"CHOOSE ACCOUNT":st->needs_code?"2 / 3   EMAIL CODE":"1 / 3   SEND EMAIL CODE");
+    lv_obj_set_style_text_color(s_wake_heading,lv_color_hex(st->linked&&!st->needs_signin?COLOR_OK:st->http>=400?COLOR_DANGER:COLOR_ACCENT),0);
+    set_text(s_wake_note,s_wake_form_error[0]?s_wake_form_error:st->message[0]?st->message:"Sign in for automatic wake");
+    lv_obj_set_style_text_color(s_wake_note,lv_color_hex(s_wake_form_error[0]?COLOR_DANGER:st->linked&&!st->needs_signin?COLOR_OK:COLOR_DIM),0);
+    set_text(s_wake_contact,st->contact[0]?st->contact:"Set account");
+    set_text(s_wake_send_label,st->busy?"Working...":st->needs_factor?"Restart email sign-in":st->needs_code?"Send another email code":st->linked?"Sign in again":"Send email code");
+    lv_obj_set_state(s_wake_send,LV_STATE_DISABLED,st->busy);
+    lv_obj_set_flag(s_wake_send,LV_OBJ_FLAG_HIDDEN,(st->needs_account||st->needs_factor)&&st->http<400);
+    set_text(lv_obj_get_child(s_wake_code,0),st->needs_factor?(st->factor_sms[st->factor_selected]?"Enter SMS code":"Enter authenticator code"):"Enter email code");
+    bool code_available=st->needs_code||(st->needs_factor&&st->factor_ready);
+    lv_obj_set_flag(s_wake_code,LV_OBJ_FLAG_HIDDEN,!code_available);
+    lv_obj_set_state(s_wake_code,LV_STATE_DISABLED,st->busy);
+    bool choose=st->needs_factor?(st->factor_count>0&&st->factor_count<=5):(st->needs_account&&st->account_count>0&&st->account_count<=5);
+    set_text(lv_obj_get_child(s_wake_choose,0),st->needs_factor?"Use this verification method":"Continue with this account");
+    if(choose){
+        char options[405]={0};size_t used=0;
+        unsigned count=st->needs_factor?st->factor_count:st->account_count;
+        for(unsigned i=0;i<count;i++)used+=(size_t)snprintf(options+used,sizeof(options)-used,"%s%s",i?"\n":"",st->needs_factor?st->factor_labels[i]:st->account_labels[i]);
+        if(strcmp(options,s_wake_options)){snprintf(s_wake_options,sizeof(s_wake_options),"%s",options);lv_dropdown_set_options(s_wake_accounts,options);}
+        if(st->needs_factor){
+            unsigned selected=lv_dropdown_get_selected(s_wake_accounts);
+            set_text(lv_obj_get_child(s_wake_choose,0),selected<st->factor_count&&st->factor_sms[selected]?"Send SMS security code":"Use authenticator app");
+        }
+    }
+    lv_obj_set_flag(s_wake_accounts,LV_OBJ_FLAG_HIDDEN,!choose);
+    lv_obj_set_flag(s_wake_choose,LV_OBJ_FLAG_HIDDEN,!choose);
+    lv_obj_set_state(s_wake_accounts,LV_STATE_DISABLED,st->busy);
+    lv_obj_set_state(s_wake_choose,LV_STATE_DISABLED,st->busy);
+    if(choose&&!s_wake_showing_accounts&&!code_available)lv_obj_scroll_to_view(s_wake_choose,LV_ANIM_ON);
+    if(code_available&&!s_wake_code_shown)lv_obj_scroll_to_view(s_wake_code,LV_ANIM_ON);
+    s_wake_code_shown=code_available;
+    s_wake_showing_accounts=choose;
+    lv_obj_set_flag(s_wake_sw,LV_OBJ_FLAG_HIDDEN,!st->linked);
+    lv_obj_set_state(s_wake_sw,LV_STATE_CHECKED,st->enabled);
+    lv_obj_set_state(s_wake_sw,LV_STATE_DISABLED,st->busy);
+    lv_obj_set_flag(s_wake_history,LV_OBJ_FLAG_HIDDEN,!st->linked||!st->wake_attempts);
+    set_text(s_wake_history,st->last_wake_requested?(st->last_wake_running?"Last wake: RUNNING confirmed":"Last wake: not yet confirmed"):(st->last_wake_running?"Last check: Muse was already running":"Last check: Muse did not respond"));
+    lv_obj_set_flag(s_wake_clear,LV_OBJ_FLAG_HIDDEN,!st->linked);
+    lv_obj_set_state(s_wake_clear,LV_STATE_DISABLED,st->busy);
+    if(s_wake_clear_armed&&esp_timer_get_time()-s_wake_clear_armed>=5000000){s_wake_clear_armed=0;set_text(s_wake_clear_label,"Remove wake access");}
+}
+static void on_open_wake(lv_event_t *e){(void)e;muse_settings_ui_open_muse_wake();}
+#if LV_USE_SNAPSHOT
+void muse_settings_ui_bench_wake(int action){
+    muse_wake_access_status_t *st=wake_view();if(!st)return;
+    if(action==1&&!st->busy&&!st->linked&&!st->needs_code&&!st->needs_account&&!st->needs_factor)on_wake_send(NULL);
+    if(action==2&&!st->busy&&(st->needs_code||(st->needs_factor&&st->factor_ready)))on_wake_code(NULL);
+    /* Fixed synthetic text only, with no live challenge: the worker must
+     * reject locally before any HTTP. Never touch an owner's code field. */
+    if((action==3||action==4)&&!st->busy&&!st->linked&&!st->needs_code&&!st->needs_account&&!st->needs_factor&&!st->challenge_active){
+        if(!s_wake_page)muse_settings_ui_open_muse_wake();
+        on_wake_code(NULL);lv_textarea_set_text(s_text_ta,"000000");
+        if(action==3)lv_obj_send_event(s_text_verify,LV_EVENT_CLICKED,NULL);
+        else if(s_text_kb){
+            const char *const *map=lv_buttonmatrix_get_map(s_text_kb);
+            for(uint32_t i=0,id=0;map[i][0];i++){
+                if(!strcmp(map[i],"\n"))continue;
+                if(!strcmp(map[i],LV_SYMBOL_OK)){
+                    lv_buttonmatrix_set_selected_button(s_text_kb,id);
+                    lv_obj_send_event(s_text_kb,LV_EVENT_VALUE_CHANGED,NULL);break;
+                }
+                id++;
+            }
+        }
+    }
+    if(!s_wake_page)return;
+    bool editor=s_current==s_text&&s_text_back==s_wake_page;
+    lv_area_t area={0};if(s_current==s_wake_page){lv_obj_update_layout(s_wake_page);lv_obj_get_coords(s_wake_send,&area);}
+    printf("@wake_ui {\"page\":%s,\"editor\":%s,\"code_handler\":%s,\"factor_handler\":%s,\"send_top\":%d,\"send_bottom\":%d}\n",s_current==s_wake_page?"true":"false",editor?"true":"false",editor&&s_text_done==on_wake_code_done?"true":"false",editor&&s_text_done==on_wake_factor_done?"true":"false",(int)area.y1,(int)area.y2);fflush(stdout);
+}
+#endif
+
+#endif
+
 static void on_hatch_host_done(const char *text) { muse_settings_set_hatch_host(text); }
 static void on_hatch_vm_done(const char *text) { muse_settings_set_hatch_vm(text); }
 
@@ -967,6 +1242,10 @@ static void build_hatch_page(lv_obj_t *tile)
     s_hatch = page(tile, "MUSE", true, &list);
     s_link_reset_armed_us = 0;
     s_link_status = note(list, "");
+#if CONFIG_MUSE_MODULE_LLM
+    row(list,LV_SYMBOL_REFRESH,"Automatic wake",&s_wake_entry_value,on_open_wake,NULL);
+    note(list,"ADVANCED CONNECTION");
+#endif
     button(list, "Reset pairing", COLOR_DANGER, on_link_reset, &s_link_reset_lbl);
     s_hatch_status = note(list, "");
     row(list, NULL, "Server", &s_hatch_host, on_hatch_host, NULL);
@@ -982,6 +1261,10 @@ static void build_hatch_page(lv_obj_t *tile)
 
 static void tick_hatch(void)
 {
+#if CONFIG_MUSE_MODULE_LLM
+    muse_wake_access_status_t *wake=wake_view();
+    set_text(s_wake_entry_value,wake&&wake->linked&&!wake->needs_signin?"Linked":"Sign in");
+#endif
     char link[96];
     const char *paired = !muse_link_hatch_linked()    ? "not paired"
                          : muse_link_sdk_token_changed() ? "paired with another SDK token, pair again to use this one"
@@ -1201,7 +1484,7 @@ static void voice_options(lv_obj_t *list){
         lv_obj_set_style_radius(pickers[i],8,0);
     }
     if(!muse_settings_voice_source())lv_obj_add_flag(s_native_voice_row,LV_OBJ_FLAG_HIDDEN);
-    note(list,"Direct uses Muse's voice and pace.\nHelio / Aria use the speed control.\nOnline uses Muse allowance.");
+    note(list,"Direct downloads the full clip first.\nHelio / Aria buffer by section.\nOnline uses Muse allowance.");
     voice_speed_state();
 }
 static void build_sound_page(lv_obj_t *tile)
@@ -1244,6 +1527,9 @@ bool muse_settings_ui_navigation(int direction){
  if(direction<0){if(s_current==s_home)return false;go_back();return true;}
  if(s_current!=s_home || !s_forward_route)return false;
  const page_t *route=s_forward_route;s_last_route=route;s_forward_route=NULL;
+#if CONFIG_MUSE_MODULE_LLM
+ if(route==&OFFLINE){muse_settings_ui_open_offline();return true;}
+#endif
  if(!*route->obj){route->build(s_tile);}
  show(*route->obj);muse_settings_ui_tick(true);return true;
 }
@@ -1533,7 +1819,7 @@ void muse_settings_ui_bench_weather_forecast(void){if(s_weather_list && s_weathe
 static void weather_refresh(lv_event_t *e){(void)e;muse_state_poke();muse_weather_request();}
 static void build_weather_page(lv_obj_t *tile){
  lv_obj_t *list;s_weather=page(tile,"WEATHER",true,&list);s_weather_list=list;
- lv_obj_t *place=label(list,&lv_font_montserrat_20,COLOR_ACCENT,STORYTELLER_WEATHER_LABEL);lv_obj_set_width(place,lv_pct(100));lv_obj_set_style_text_align(place,LV_TEXT_ALIGN_CENTER,0);
+ lv_obj_t *place=label(list,&lv_font_montserrat_20,COLOR_ACCENT,"Configured weather location");lv_obj_set_width(place,lv_pct(100));lv_obj_set_style_text_align(place,LV_TEXT_ALIGN_CENTER,0);
  s_weather_now=label(list,&lv_font_montserrat_28,COLOR_TEXT,"Loading forecast...");lv_obj_set_width(s_weather_now,lv_pct(100));lv_obj_set_style_text_align(s_weather_now,LV_TEXT_ALIGN_CENTER,0);
  s_weather_detail=note(list,"");s_weather_updated=note(list,"Getting weather over Wi-Fi");
  s_weather_refresh=button(list,"Refresh forecast",COLOR_ACCENT,weather_refresh,&s_weather_refresh_label);
@@ -1552,7 +1838,7 @@ static void tick_weather(void){
    snprintf(buf,sizeof(buf),"%.0f F  |  %s",w.temperature,muse_weather_description(w.code));set_text(s_weather_now,buf);
    snprintf(buf,sizeof(buf),"Feels %.0f F  |  Wind %.0f mph",w.feels,w.wind);set_text(s_weather_detail,buf);
    for(unsigned i=0;i<5;i++){s_weather_icon_codes[i]=w.days[i].code;lv_obj_invalidate(s_weather_icons[i]);snprintf(buf,sizeof(buf),"%s  %s\nHigh %.0f F / Low %.0f F  |  Rain %d%%",i==0?"Today":w.days[i].date+5,muse_weather_description(w.days[i].code),w.days[i].high,w.days[i].low,w.days[i].rain);set_text(s_weather_days[i],buf);}
-  }else{set_text(s_weather_now,w.busy?"Loading forecast...":"Weather not loaded");set_text(s_weather_detail,STORYTELLER_WEATHER_LABEL);}
+  }else{set_text(s_weather_now,w.busy?"Loading forecast...":"Weather not loaded");set_text(s_weather_detail,"Configured location");}
  }
  if(w.valid)snprintf(buf,sizeof(buf),"Forecast %s | %lu min ago\n%s%s",w.time,(unsigned long)(w.age_seconds/60),w.note,w.age_seconds>=900?" / older data":"");else snprintf(buf,sizeof(buf),"%s",w.note);set_text(s_weather_updated,buf);
  if(w.busy || w.retry_seconds)lv_obj_add_state(s_weather_refresh,LV_STATE_DISABLED);else lv_obj_remove_state(s_weather_refresh,LV_STATE_DISABLED);
@@ -1874,6 +2160,8 @@ static void command_guide_card(lv_obj_t *list,const char *title,const char *comm
     command_guide_text(c,commands,&lv_font_montserrat_16,COLOR_TEXT);
     if(tip)command_guide_text(c,tip,&lv_font_montserrat_14,COLOR_DIM);
 }
+#include "muse_offline_notes_ui.inc"
+
 static void build_commands_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
@@ -1916,6 +2204,14 @@ static const page_t COMMANDS = { &s_commands, build_commands_page };
 static const page_t WEATHER = { &s_weather, build_weather_page };
 static const page_t WIFI = { &s_wifi, build_wifi_page };
 static const page_t HATCH = { &s_hatch, build_hatch_page };
+void muse_settings_ui_open_muse_wake(void){
+#if CONFIG_MUSE_MODULE_LLM
+    s_last_route=&HATCH;s_forward_route=NULL;if(!s_wake_page)build_wake_access(s_tile);show(s_wake_page);tick_wake_access();
+#else
+    muse_settings_ui_open_muse();
+#endif
+}
+void muse_settings_ui_open_muse(void){s_last_route=&HATCH;s_forward_route=NULL;if(!s_hatch)build_hatch_page(s_tile);show(s_hatch);tick_hatch();}
 static const page_t BLE = { &s_ble, build_ble_page };
 static const page_t SOUND = { &s_sound, build_sound_page };
 static const page_t SLEEP = { &s_sleep, build_sleep_page };
@@ -1931,10 +2227,60 @@ static void on_camera(lv_event_t *e)
 }
 #endif
 
+#if CONFIG_MUSE_MODULE_LLM
+static void story_mode_changed(lv_event_t *e){muse_settings_set_story_art(lv_dropdown_get_selected(lv_event_get_target(e)));muse_story_clear();}
+static void story_view(lv_event_t *e){(void)e;muse_ui_show_story();}
+static void build_story_page(lv_obj_t *tile){
+ lv_obj_t *list;s_story_page=page(tile,"ILLUSTRATED STORIES",true,&list);
+ note(list,"A cover and scenes to read along with your story.");
+ lv_obj_t *choice=lv_dropdown_create(list);lv_obj_set_width(choice,lv_pct(100));
+ lv_dropdown_set_options(choice,"Pictures off\nLocal graphics only\nMuse art + local graphics");lv_dropdown_set_selected(choice,muse_settings_story_art());
+ lv_obj_add_event_cb(choice,story_mode_changed,LV_EVENT_VALUE_CHANGED,NULL);
+ button(list,"View current illustrations",COLOR_ACCENT,story_view,NULL);
+ note(list,"Ask for a story normally. Local graphics appear first. Muse illustrations replace them when ready, without holding up narration. Tap an uncovered picture to browse; spoken words advance scenes automatically.");
+ note(list,"Offline AI stories get covers and scene graphics drawn entirely on this device. They are local illustrations, not a diffusion image model. Notes, dictation and saved local chats stay offline.");
+ note(list,"Muse artwork uses the native tools in your existing account and may count toward its allowance. No extra provider or paid API is added. Four illustrations do not limit story length.");
+}
+static const page_t STORY={&s_story_page,build_story_page};
+void muse_settings_ui_open_story(void){s_last_route=&STORY;s_forward_route=NULL;if(!s_story_page)build_story_page(s_tile);show(s_story_page);}
+static void live_toggle(lv_event_t *e){(void)e;if(muse_live_active())muse_live_end();else muse_ui_start_live();}
+static void live_interrupt(lv_event_t *e){(void)e;muse_live_action();}
+static void build_live_page(lv_obj_t *tile){
+    lv_obj_t *list;s_live_page=page(tile,"LIVE CONVERSATION",true,&list);
+    lv_obj_t *controls=lv_obj_create(list);lv_obj_remove_style_all(controls);lv_obj_set_size(controls,lv_pct(100),44);
+    lv_obj_set_flex_flow(controls,LV_FLEX_FLOW_ROW);lv_obj_set_flex_align(controls,LV_FLEX_ALIGN_SPACE_BETWEEN,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);lv_obj_remove_flag(controls,LV_OBJ_FLAG_SCROLLABLE);
+    s_live_start=button(controls,LV_SYMBOL_AUDIO " Start call",COLOR_OK,live_toggle,&s_live_start_label);
+    s_live_interrupt=button(controls,"Interrupt",COLOR_ACCENT,live_interrupt,NULL);
+    lv_obj_set_size(s_live_start,lv_pct(48),44);lv_obj_set_size(s_live_interrupt,lv_pct(48),44);
+    lv_obj_set_style_text_font(s_live_start_label,&lv_font_montserrat_16,0);
+    lv_obj_set_style_text_font(lv_obj_get_child(s_live_interrupt,0),&lv_font_montserrat_16,0);
+    lv_obj_t *status=card(list,false);lv_obj_set_flex_flow(status,LV_FLEX_FLOW_COLUMN);
+    s_live_status=label(status,&lv_font_montserrat_16,COLOR_OK,"Microphone off");
+    s_live_caption=label(status,&lv_font_montserrat_16,COLOR_TEXT,"Start a hands-free call with your Muse.");
+    lv_obj_set_width(s_live_caption,lv_pct(100));lv_label_set_long_mode(s_live_caption,LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(s_live_caption,56);
+    note(list,"Start opens the avatar and scrollable transcript on home. Speak naturally; Muse ends your turn automatically. Send turn or the middle front button finishes your question. During a reply, Interrupt opens your next turn. End call closes the microphone. Sound stays available during a call.");
+    note(list,"Uses Muse's native live-call voice, current volume and existing allowance. Your story voice and offline tools remain separate.");
+}
+static const page_t LIVE={&s_live_page,build_live_page};
+void muse_settings_ui_open_live(void){s_last_route=&LIVE;s_forward_route=NULL;if(!s_live_page)build_live_page(s_tile);show(s_live_page);}
+static void tick_live(void){
+    muse_live_status_t s;muse_live_status(&s);
+    set_text(s_live_status,s.active?(s.playing?"Muse is speaking":s.listening?"Microphone on - listening":"Connecting / thinking"):"Microphone off");
+    set_text(s_live_caption,s.active&&s.caption[0]?s.caption:s.detail[0]?s.detail:"Start a hands-free call with your Muse.");
+    set_text(s_live_start_label,s.active?LV_SYMBOL_STOP " End call":LV_SYMBOL_AUDIO " Start call");
+    set_text(lv_obj_get_child(s_live_interrupt,0),s.listening?"Send turn":s.playing?"Interrupt":"Speak");
+    if(s.active&&s.ready)lv_obj_remove_state(s_live_interrupt,LV_STATE_DISABLED);else lv_obj_add_state(s_live_interrupt,LV_STATE_DISABLED);
+}
+#endif
 static void build_home(lv_obj_t *tile)
 {
     lv_obj_t *list;
     s_home = page(tile, "SETTINGS", false, &list);
+#if CONFIG_MUSE_MODULE_LLM
+    row(list, LV_SYMBOL_AUDIO, "Offline transcribe", &s_home_transcribe, on_open_transcribe, NULL);
+    set_text(s_home_transcribe,"Auto / English");
+#endif
     row(list, LV_SYMBOL_IMAGE, "Weather", &s_home_weather, on_nav, (void *)&WEATHER);
     row(list, LV_SYMBOL_WIFI, "Wi-Fi", &s_home_wifi, on_nav, (void *)&WIFI);
     row(list, LV_SYMBOL_HOME, "Muse", &s_home_hatch, on_nav, (void *)&HATCH);
@@ -1942,11 +2288,16 @@ static void build_home(lv_obj_t *tile)
     row(list, LV_SYMBOL_VOLUME_MAX, "Sound", &s_home_sound, on_nav, (void *)&SOUND);
 #if CONFIG_MUSE_MODULE_LLM
     lv_obj_t *guide_value;
+    lv_obj_t *live_value;row(list,LV_SYMBOL_AUDIO,"Live conversation",&live_value,on_nav,(void *)&LIVE);set_text(live_value,"Hands-free");
+    lv_obj_t *story_value;row(list,LV_SYMBOL_IMAGE,"Storybook",&story_value,on_nav,(void *)&STORY);set_text(story_value,"Covers / scenes");
     row(list, LV_SYMBOL_LIST, "Voice Commands", &guide_value, on_nav, (void *)&COMMANDS);
     set_text(guide_value,"Guide");
     row(list,LV_SYMBOL_IMAGE,"Startup",&s_home_startup,on_nav,(void *)&STARTUP);
 #endif
 #if CONFIG_MUSE_MODULE_LLM
+    row(list, LV_SYMBOL_BELL, "Muse updates", &s_home_updates, on_nav, (void *)&UPDATES);
+    row(list, LV_SYMBOL_EDIT, "Offline tools", &s_home_offline, on_open_offline, NULL);
+    set_text(s_home_offline,"Live notes / AI");
     row(list, LV_SYMBOL_AUDIO, "Recorder", &s_home_recorder, on_nav, (void *)&RECORDER);
     set_text(s_home_recorder,"Connecting...");
     row(list, LV_SYMBOL_SD_CARD, "microSD", &s_home_sd, on_nav, (void *)&SD);
@@ -1969,6 +2320,9 @@ static void tick_home(void)
 {
 #if CONFIG_MUSE_MODULE_LLM
     set_text(s_home_startup,muse_settings_startup_splash()?"On":"Off");
+    muse_notifications_copy(&s_updates_view);
+    if(s_updates_view.unread)set_val(s_home_updates,"%u new",s_updates_view.unread);
+    else set_text(s_home_updates,!s_updates_view.enabled?"Off":s_updates_view.online?"Listening":"Connecting...");
     muse_recorder_view_t rec;muse_memory_recorder_copy(&rec);
     char rec_text[32];uint32_t rec_color=COLOR_DIM;
     if(rec.active){
@@ -2056,6 +2410,9 @@ void muse_settings_ui_build(lv_obj_t *tile)
     set_text(s_home_weather,"Loading...");
     muse_weather_init();
     show(s_home);
+#if CONFIG_MUSE_MODULE_LLM
+    if(muse_settings_offline_mode())offline_restore();
+#endif
 }
 
 void muse_settings_ui_bench_recorder_status(void){
@@ -2067,7 +2424,8 @@ void muse_settings_ui_bench_recorder_status(void){
 
 bool muse_settings_ui_recorder_keep_awake(void){
 #if CONFIG_MUSE_MODULE_LLM
- return s_current==s_recorder_page && !muse_settings_recorder_sleep_enforced();
+ if(s_current && (s_current==s_wake_page || (s_current==s_text&&s_text_back==s_wake_page)) && atomic_load(&s_signin_awake_since) && lv_tick_elaps(atomic_load(&s_signin_awake_since))<10u*60u*1000u)return true;
+ return muse_settings_offline_mode()==3||(muse_settings_ui_offline_active()&&(muse_memory_local_busy()||s_offline_reading))||(s_current==s_recorder_page && !muse_settings_recorder_sleep_enforced());
 #else
  return false;
 #endif
@@ -2084,12 +2442,21 @@ void muse_settings_ui_bench_recorder_sleep(int change){
 
 void muse_settings_ui_tick(bool visible)
 {
+#if CONFIG_MUSE_MODULE_LLM
+    if(s_live_page&&s_current==s_live_page){if(visible)tick_live();return;}
+    if(muse_settings_ui_offline_active()){
+        tick_offline();
+        if(s_current==s_offline_page||s_current==s_offline_menu||s_current==s_local_page||s_current==s_local_menu)return;
+    }
+#endif
     /* The monitor must also stop on sleep and resume when the page wakes. */
     muse_voice_set_monitor(visible && !muse_state_asleep() && s_current == s_sound && !muse_board->epaper);
     if (!visible) {
         return;
     }
 #if CONFIG_MUSE_MODULE_LLM
+    if(s_current==s_updates_page||s_current==s_updates_detail){tick_updates();return;}
+    if(s_current==s_wake_page){tick_wake_access();return;}
     if(s_current==s_recorder_page){tick_recorder();return;}
     if(s_current==s_sd_page){tick_sd();return;}
 #endif

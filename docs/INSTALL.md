@@ -39,3 +39,10 @@ procedures. Do not assume one device’s offsets are correct for another layout.
 
 After flashing, confirm a single healthy boot, live UI, module-ready status, speech capture,
 narration and touch controls. A successful write digest alone does **not** establish a healthy boot.
+
+
+### Offline multilingual adapter (0.15.0)
+
+The source preview includes `module/runtime/muse_whisper_tasks.c`. It requires the **matching target AXERA SDK headers**, the existing isolated `/opt/muse-whisper-base` installation and native compiler. Do not substitute system library packages, replace model binaries or restart vendor routers to enable it. The development reference compiled with `gcc -shared -fPIC -O2 -Wall -Wextra -Werror -I/path/to/matching/sdk/include muse_whisper_tasks.c -o whisper_tasks.so -ldl -lm`. Install the checked adapter beside the isolated Whisper assets together with the matching Python runtime files, while the bridge is idle and backed up. A guarded maintenance installer is required; the public source preview is not a universal one-click firmware flasher.
+
+The adapter selects standard Whisper language/task tokens only in the owned child process. Normal Muse push-to-talk retains its English profile. No vendor SDK headers, model weights, private audio or account data are redistributed here.

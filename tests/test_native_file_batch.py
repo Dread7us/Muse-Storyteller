@@ -13,6 +13,7 @@ def harness():
 #include <cstdio>
 #include <string>
 #include <vector>
+#include "muse_diagnostics.h"
 #define EXT_RAM_BSS_ATTR
 #define portENTER_CRITICAL(x) ((void)0)
 #define portEXIT_CRITICAL(x) ((void)0)
@@ -50,7 +51,7 @@ class NativeFileBatches(unittest.TestCase):
   if not cc:raise unittest.SkipTest('Linux CI checks the production range buffer.')
   cls.temp=tempfile.TemporaryDirectory();cls.addClassCleanup(cls.temp.cleanup)
   src=Path(cls.temp.name)/'batch.cpp';src.write_text(harness());cls.exe=src.with_suffix('')
-  subprocess.run([cc,'-std=c++17',str(src),'-o',str(cls.exe)],check=True,capture_output=True)
+  subprocess.run([cc,'-std=c++17','-I',str(ROOT/'firmware/overlay/esp32/components/muse'),str(src),'-o',str(cls.exe)],check=True,capture_output=True)
  def case(self,c):subprocess.run([str(self.exe),c],check=True,capture_output=True)
  def test_full_batch_and_range_header(self):self.case('batch')
  def test_small_requests_keep_their_own_size_limit(self):self.case('small_limit')

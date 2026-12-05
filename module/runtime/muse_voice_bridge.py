@@ -28,7 +28,7 @@ from muse_voice_backend import (ASR_MODEL, TTS_MODEL, Backend, BridgeError,
 PROTOCOL = 1
 SERVICE = "musevoice"
 CAPABILITIES = ["local_asr", "local_tts", "playback_join", "generation_cancel", "playback_control"]
-ACTIONS = {"inspect", "hello", "status", "listen_begin", "listen_end", "speak", "cancel", "memory", "control", "cloud"}
+ACTIONS = {"inspect", "hello", "status", "listen_begin", "listen_end", "speak", "cancel", "memory", "control", "cloud", "live_begin", "live_step", "live_end"}
 REQUEST_LIMIT = 64 * 1024  # permits JSON escaping of the bounded 8192-byte text
 
 
@@ -56,6 +56,10 @@ def parse_request(action, envelope, allowed_route):
     # Metadata remains outside data in its bounded JSON header.
     if action == "cloud" and isinstance(data, str) and isinstance(req.get("raw_info"), dict):
         data = dict(req['raw_info'],op='raw_block',audio=data)
+    elif action == 'live_step' and isinstance(data,str) and isinstance(req.get('raw_info'),dict):
+        # The stock RAW router supplies canonical base64 locally. The same
+        # packet/PCM checks still bind metadata to those exact decoded bytes.
+        data = dict(req['raw_info'],audio=data)
     if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", request_id) or not isinstance(data, dict):
         raise BridgeError(-2, "Invalid request identity")
     generation, session = data.get("generation"), data.get("session")
@@ -79,6 +83,13 @@ def parse_request(action, envelope, allowed_route):
         level=data.get("mic_level",100)
         if type(level) is not int or not 0 <= level <= 100:
             raise BridgeError(-2,"Microphone level must be an integer from 0 to 100")
+    if action == 'live_begin':
+        if type(data.get('packet_check',False)) is not bool:raise BridgeError(-2,'Unsupported live packet check')
+        if type(data.get('mic_frames',640)) is not int or data.get('mic_frames',640) not in (640,1280,2560):raise BridgeError(-2,'Unsupported live frame profile')
+        for field, default in (('volume',60),('mic_level',100)):
+            value=data.get(field,default)
+            if type(value) is not int or not 0<=value<=100:
+                raise BridgeError(-2,'Invalid live audio level')
     return {"route": route, "request_id": request_id, "action": action,
             "data": data, "generation": generation, "session": session}
 
@@ -128,6 +139,9 @@ class Engine:
         self.emit(req["route"], response(req, event, **fields))
 
     def fail(self, req, error):
+        from muse_diagnostics import record as diagnostic,error_kind,OPS
+        action=req.get('action','unknown');action=action if action in OPS else 'unknown'
+        diagnostic('service_error',op=action,code=int(error.code),kind=error_kind(error),generation=int(req.get('generation',0)))
         self.send(req, "error", code=error.code, message=error.message)
 
     def ready_event(self, req, busy=False):
@@ -143,21 +157,28 @@ class Engine:
         with self.lock:
             op=req['data'].get('op')
             if not self.ready or self.failure or req['session']!=self.session:raise ValueError('Wait for the voice module to be ready')
-            if op=='recstart':
+            if op in ('recstart','recchat','rectrans'):
                 if self.recorder.snapshot()['active']:return self.recorder.snapshot()
                 if self.current or self.pending:raise ValueError('Finish Muse speaking before recording')
                 level=req['data'].get('offset',100)
                 if type(level) is not int or not 0<=level<=100:raise ValueError('Invalid microphone level')
-                self.recorder.prepare(req['data'].get('page',1)==1)
+                if op=='rectrans' and not getattr(self,'multilingual_available',False):raise ValueError('Offline translation is not ready; restart Module after installation')
+                self.recorder.prepare(req['data'].get('page',1)==1,purpose='chat' if op=='recchat' else 'transcribe' if op=='rectrans' else 'note')
                 internal=dict(req);internal.update(action='record_begin',request_id='rec-'+uuid.uuid4().hex,generation=0)
                 internal['data']=dict(req['data'],mic_level=level)
                 self.pending=Operation(internal);self.wake.set()
             elif op=='recstop':
                 current=self.current or self.pending
                 if current and current.req['action']=='record_begin':current.end.set()
-            elif op in ('recprev','recnext'):return self.recorder.select(-1 if op=='recprev' else 1)
-            self.recorder.review_if_idle(lambda:self.ready and not self.stop.is_set() and not (self.current or self.pending))
-            return self.recorder.snapshot(page=req['data'].get('page',0) if op=='recpage' else None,original=req['data'].get('offset',0)==1)
+            elif op=='recpolish':
+                if self.current or self.pending:raise ValueError('Finish playback before local cleanup')
+                self.recorder.polish_start(lambda:self.ready and not self.stop.is_set() and not (self.current or self.pending) and not getattr(getattr(self,'offline_chat',None),'busy',False))
+            elif op=='recpcancel':self.recorder.polish_stop()
+            elif op in ('recprev','recnext'):return self.recorder.select(-1 if op=='recprev' else 1,original=req['data'].get('offset',0)==1)
+            self.recorder.review_if_idle(lambda:self.ready and not self.stop.is_set() and not (self.current or self.pending) and not getattr(getattr(self,'offline_chat',None),'busy',False))
+            options=dict(page=10**9 if op=='reclive' else req['data'].get('page',0) if op in ('recpage','recpolish') else None,original=(op=='reclive' and self.recorder.state.get('purpose')!='transcribe') or req['data'].get('offset',0)==1)
+            if self.recorder.state.get('purpose')=='transcribe':options['view']=req['data'].get('offset',0)
+            return self.recorder.snapshot(**options)
 
     def submit(self, req):
         with self.lock:
@@ -173,11 +194,15 @@ class Engine:
                 if session in self.retired_sessions:
                     self.fail(req, BridgeError(-21, "Retired boot session"))
                     return
+                if self.current and self.current.req['action']=='record_begin' and session==self.session:
+                    self.ready_event(req,True)
+                    return
                 if self.pending:
                     self.fail(req, BridgeError(-22, "Ownership claim already pending"))
                     return
                 if self.current:
-                    self.current.cancel.set()
+                    if self.current.req['action']=='record_begin':self.current.end.set()
+                    else:self.current.cancel.set()
                 self.pending = Operation(req)
                 self.wake.set()
                 return
@@ -193,6 +218,29 @@ class Engine:
                 self.ready_event(req, bool(self.current or self.pending))
                 return
             current = self.current
+            if action in ("live_step", "live_end"):
+                target = current or self.pending
+                if not target or target.req['action'] != 'live_begin' or target.req['generation'] != generation or target.req['session'] != session:
+                    self.fail(req, BridgeError(-21, 'No matching live call is active')); return
+                if action == 'live_end':
+                    target.end_req = req; target.end.set(); return
+                try:
+                    live = getattr(target, 'live', None)
+                    if live is None: raise ValueError('Live microphone is still opening')
+                    state = live.step(req['data'])
+                    self.send(req, 'live_step', **state)
+                except (ValueError, queue.Full) as exc:
+                    kind=type(exc).__name__;message=str(exc)
+                    safe=message if message in {'Live packet metadata integrity check failed','Live sample count mismatch','Live speaker integrity check failed','Invalid silent live block','Live audio step is out of order','Conflicting repeated live step','Live audio is not ready','Unsupported live speaker codec','Invalid live sample count'} else kind
+                    print(json.dumps(dict(phase='live_packet_rejected',kind=safe,seq=req['data'].get('seq'),next_seq=getattr(live,'last_seq',-1)+1)),flush=True)
+                    # A later output packet may arrive after an earlier UART
+                    # frame was lost. Reject it without committing samples and
+                    # ask for the missing sequence; the Core owns bounded retry.
+                    fatal=message in ('Conflicting repeated live step','Live audio is not ready')
+                    if fatal:
+                        target.cancel.set();self.fail(req,BridgeError(-36,'Live audio lost synchronization; start a new call'))
+                    else:self.send(req,'live_nack',next_seq=getattr(live,'last_seq',-1)+1)
+                return
             if action == "control":
                 target=current if current and current.req["generation"]==generation else self.pending
                 if not target or target.req["action"]!="speak" or target.req["generation"]!=generation or target.req["session"]!=session:
@@ -248,11 +296,14 @@ class Engine:
             startup_at=time.monotonic()
             backend.initialize()
             self.backend=backend
+            self.multilingual_available=hasattr(backend,"set_multilingual") and Path("/opt/muse-whisper-base/whisper_tasks.so").is_file()
             print(json.dumps(dict(phase='startup_ready',seconds=round(time.monotonic()-startup_at,3),recognizer=getattr(backend,'recognizer_name',ASR_MODEL))),flush=True)
             self.recognizer_name=getattr(backend,"recognizer_name",ASR_MODEL)
             self.meter = backend.mic
             with self.lock:
                 self.ready = True
+                from muse_diagnostics import record as diagnostic,resource_fields
+                diagnostic('service_ready',**resource_fields())
             while not self.stop.is_set():
                 with self.lock:
                     operation, self.pending = self.pending, None
@@ -310,9 +361,29 @@ class Engine:
                             raise Cancelled()
                         cleanup_ok = True
                         self.send(req, "done", joined=True)
+                    elif req["action"] == "live_begin":
+                        from muse_live_audio import LiveAudio,CaptureUnavailable
+                        operation.live = LiveAudio(req['data'].get('volume',60), req['data'].get('mic_level',100),req['data'].get('mic_frames',640),req['data'].get('packet_check',False))
+                        try:
+                            operation.live.run(backend, operation.cancel, operation.end,
+                                               lambda: self.send(req, 'live_ready', ready=True))
+                        except Exception as exc:
+                            # Live is optional. Its failure must never kill the
+                            # warmed recognizer/narrator or the normal Muse path.
+                            if isinstance(exc,CaptureUnavailable):raise BridgeError(-44,'Live microphone audio is unavailable') from exc
+                            raise BridgeError(-36,'Live audio stopped safely; start a new call') from exc
+                        cleanup_ok = True
+                        self.send(operation.end_req or req, 'live_ended', joined=True)
                     elif req["action"] == "record_begin":
                         backend.set_mic_level(req['data'].get('mic_level',100))
-                        self.recorder.run(backend,operation.cancel,operation.end)
+                        multilingual=req['data'].get('op')=='rectrans'
+                        try:
+                            if multilingual:backend.set_multilingual(True)
+                            self.recorder.run(backend,operation.cancel,operation.end)
+                        finally:
+                            if multilingual:
+                                backend.stop_asr()
+                                backend.set_multilingual(False)
                         cleanup_ok=True
                     elif req["action"] == "listen_begin":
                         self.meter.suspend()
@@ -335,7 +406,7 @@ class Engine:
                     if not operation.cancel_reqs:
                         self.send(req, "cancelled", joined=True)
                 except BridgeError as exc:
-                    if exc.code in (-12,-35): backend.pause_asr()
+                    if exc.code in (-12,-35,-36): backend.pause_asr()
                     else: backend.stop_asr()
                     backend.stop_audio()
                     cleanup_ok = True
@@ -354,12 +425,12 @@ class Engine:
                                 self.fail(cancel_req, BridgeError(-31, "Native cancellation could not be confirmed"))
                         if not cleanup_ok:
                             self.fail(operation.end_req or req, BridgeError(-31, "Native voice cleanup could not be confirmed"))
-                        elif req["action"] in ("speak", "listen_begin"):
+                        elif req["action"] in ("speak", "listen_begin", "live_begin"):
                             self.finished_generations.add(req["generation"])
                         self.current = None
                         if req["action"]=="record_begin":
                             self.recorder.released()
-                            self.recorder.review_if_idle(lambda:self.ready and not self.stop.is_set() and not (self.current or self.pending))
+                            self.recorder.review_if_idle(lambda:self.ready and not self.stop.is_set() and not (self.current or self.pending) and not getattr(getattr(self,'offline_chat',None),'busy',False))
                     self.meter.block(False)
         except Exception as exc:
             failure = exc if isinstance(exc, BridgeError) else BridgeError(-99, "Local voice service failed")
@@ -504,7 +575,9 @@ def serve(state_dir):
     pushes = {}
     try:
         while not stop.is_set():
-            if server.readable(reply_poll_ms(cloud)):
+            active_operation = engine.current
+            live_busy = active_operation is not None and active_operation.req['action']=='live_begin'
+            if server.readable(min(5,reply_poll_ms(cloud)) if live_busy else reply_poll_ms(cloud)):
                 try:
                     frames = server.recv_multipart(2)
                     if len(frames) != 2:

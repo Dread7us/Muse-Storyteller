@@ -5,7 +5,7 @@ import array,collections,io,json,math,os,queue,re,subprocess,threading,time,uuid
 from pathlib import Path
 MODEL='whisper-base';BASE_HOME=Path('/opt/muse-whisper-base');RATE=32000
 class Segmenter:
- def __init__(self,emit,max_seconds=28.,silence=.7):self.emit=emit;self.cap=int(max_seconds*RATE);self.silence=silence;self.active=False;self.pre=bytearray();self.buffer=bytearray();self.voiced=0.;self.quiet=0.;self.overlap=False
+ def __init__(self,emit,max_seconds=28.,silence=.7,soft_seconds=0.):self.emit=emit;self.cap=int(max_seconds*RATE);self.soft=int(soft_seconds*RATE);self.silence=silence;self.active=False;self.pre=bytearray();self.buffer=bytearray();self.voiced=0.;self.quiet=0.;self.overlap=False
  def begin(self):self.active=True;self.buffer=bytearray(self.pre);self.voiced=0.;self.quiet=0.;self.overlap=False
  def flush(self,forced=False):
   if self.buffer and self.voiced>=.12:self.emit(bytes(self.buffer),self.overlap)
@@ -19,6 +19,7 @@ class Segmenter:
   else:self.quiet+=duration
   if not self.voiced and len(self.buffer)>RATE//2:self.buffer=self.buffer[-RATE//2:]
   if len(self.buffer)>=self.cap:self.flush(True)
+  elif self.soft and len(self.buffer)>=self.soft and self.voiced and self.quiet>=.12:self.flush()
   elif self.voiced and self.quiet>=self.silence:self.flush()
  def finish(self):
   if self.active:self.flush();self.active=False
@@ -29,9 +30,22 @@ def dedupe(previous,text):
   if old[-n:]==new[:n]:return text[matches[n-1].end():].lstrip(' ,.;:!?')
  return text.strip()
 
+def multilingual_decode(pcm,decode,held=None):
+ text,metadata=decode(pcm,50359)
+ confidence=metadata['confidence']
+ if held and confidence<.82 and metadata['language_token']!=held:
+  detected=metadata['language'];text,metadata=decode(pcm,50359,held)
+  metadata.update(confidence=confidence,language_held=True,detected_language=detected)
+ if held is None or confidence>=.82:held=metadata['language_token']
+ metadata['original']=text
+ if metadata['language']!='en':text,_=decode(pcm,50358,metadata['language_token'])
+ metadata['english']=text
+ return text,metadata,held
+
 class WhisperASR:
  def __init__(self,gain=lambda:100,capture_endpoint='ipc:///tmp/llm/pcm.cap.socket',startup_timeout=90):
   self.warm_seconds=0.;self.warmed=False;self.last_frame=0.;self.gain=gain;self.endpoint=capture_endpoint;self.stop=threading.Event();self.ready=threading.Event();self.frame=threading.Event();self.lock=threading.RLock();self.jobs=queue.Queue(6);self.outputs=queue.Queue();self.epoch=0;self.finished=threading.Event();self.finished.set();self.failure=None;self.busy=False;self.proc=None;self.count=0;self.last_decode=0.;self.finish_at=None;self.preroll_blocked=False;self.segmenter=Segmenter(self._enqueue)
+  self.multilingual=False;self.last_result={}
   self.worker=threading.Thread(target=self._work,name='whisper-base-worker',daemon=True);self.worker.start()
   if not self.ready.wait(startup_timeout):self.close();raise RuntimeError('Whisper-base startup timed out')
   if self.failure:self.close();raise RuntimeError('Whisper-base could not start: '+self.failure)
@@ -44,7 +58,7 @@ class WhisperASR:
    p=Path('/var/lib/muse-core2-bridge/whisper-asr-status.json');tmp=p.with_suffix('.new');tmp.write_text(json.dumps(dict(model=MODEL,ready=self.ready.is_set() and not self.failure and not self.stop.is_set(),warmed=self.warmed,warm_seconds=round(self.warm_seconds,3),capture_age_seconds=round(time.monotonic()-self.last_frame,3) if self.last_frame else None,busy=self.busy,error=self.failure,chunks=self.count,last_decode_seconds=round(self.last_decode,3))));os.chmod(tmp,0o600);os.replace(tmp,p)
   except OSError:pass
  def _enqueue(self,pcm,overlap):
-  try:self.jobs.put_nowait((self.epoch,pcm,overlap))
+  try:self.jobs.put_nowait((self.epoch,pcm,overlap,self.multilingual))
   except queue.Full:self.failure='Whisper recognition backlog is full';self.finished.set()
  def begin(self):
   if self.failure:raise RuntimeError(self.failure)
@@ -55,6 +69,11 @@ class WhisperASR:
     try:self.outputs.get_nowait()
     except queue.Empty:break
   return self.epoch
+ def set_multilingual(self,enabled):
+  with self.lock:
+   if self.segmenter.active or self.busy or not self.jobs.empty():raise RuntimeError('Finish recognition before changing language mode')
+   if enabled and not (BASE_HOME/'whisper_tasks.so').is_file():raise RuntimeError('Offline translation adapter is not installed')
+   self.multilingual=bool(enabled);self.segmenter=Segmenter(self._enqueue,max_seconds=12. if enabled else 28.,silence=.4 if enabled else .7,soft_seconds=4. if enabled else 0.)
  def output_guard(self,on):
   with self.lock:self.preroll_blocked=bool(on);self.segmenter.pre.clear()
  def finish(self):
@@ -66,9 +85,9 @@ class WhisperASR:
  def poll(self):
   if self.failure:raise RuntimeError(self.failure)
   while True:
-   try:epoch,text=self.outputs.get_nowait()
+   try:epoch,text,metadata=self.outputs.get_nowait()
    except queue.Empty:return None
-   if epoch==self.epoch:return text
+   if epoch==self.epoch:self.last_result=metadata;return text
  def _capture(self):
   import muse_zmq as z
   from muse_mic_meter import scaled_pcm,pcm_db
@@ -88,7 +107,8 @@ class WhisperASR:
  def _work(self):
   import muse_zmq as z
   from muse_voice_backend import encode,pack_pair
-  ctx=z.Context();identity=uuid.uuid4().hex[:16];route='ipc:///tmp/musevoice/client-'+uuid.uuid4().hex[:24]+'.sock';rpc='ipc:///tmp/musevoice/whisper-audio-'+identity+'.sock';feed='ipc:///tmp/musevoice/whisper-pcm-'+identity+'.sock';pull=ctx.socket(z.PULL,timeout_ms=100,max_bytes=65536);pull.bind(route);pub=ctx.socket(z.XPUB,timeout_ms=1000,max_bytes=2*1024*1024);pub.bind(feed);proxy_stop=threading.Event();proxy_ready=threading.Event();task=None;proxy=None
+  from muse_whisper_tasks import Tasks
+  ctx=z.Context();identity=uuid.uuid4().hex[:16];route='ipc:///tmp/musevoice/client-'+uuid.uuid4().hex[:24]+'.sock';rpc='ipc:///tmp/musevoice/whisper-audio-'+identity+'.sock';feed='ipc:///tmp/musevoice/whisper-pcm-'+identity+'.sock';control='/tmp/musevoice/whisper-task-'+identity;report=control+'-result';tasks=Tasks(control,report);pull=ctx.socket(z.PULL,timeout_ms=100,max_bytes=65536);pull.bind(route);pub=ctx.socket(z.XPUB,timeout_ms=1000,max_bytes=2*1024*1024);pub.bind(feed);proxy_stop=threading.Event();proxy_ready=threading.Event();task=None;proxy=None
   def serve_audio():
    rep=ctx.socket(z.REP,timeout_ms=100,max_bytes=65536);rep.bind(rpc);proxy_ready.set()
    try:
@@ -116,7 +136,10 @@ class WhisperASR:
       if 'llm_whisper' in (proc/'comm').read_text():raise RuntimeError('Another Whisper process is already running')
      except FileNotFoundError:pass
    proxy=threading.Thread(target=serve_audio,name='whisper-private-audio-rpc',daemon=True);proxy.start();assert proxy_ready.wait(3)
-   env=dict(os.environ,LD_PRELOAD=str(BASE_HOME/'audio_rpc_shim.so'),MUSE_STT_PRIVATE_AUDIO_RPC=rpc,LD_LIBRARY_PATH=str(BASE_HOME/'lib')+':/opt/m5stack/lib:/opt/lib:/usr/local/m5stack/lib')
+   tasks.select()
+   preloads=str(BASE_HOME/'audio_rpc_shim.so')
+   if (BASE_HOME/'whisper_tasks.so').is_file():preloads+=':'+str(BASE_HOME/'whisper_tasks.so')
+   env=dict(os.environ,LD_PRELOAD=preloads,MUSE_WHISPER_TASK_CONTROL=control,MUSE_WHISPER_TASK_REPORT=report,MUSE_STT_PRIVATE_AUDIO_RPC=rpc,LD_LIBRARY_PATH=str(BASE_HOME/'lib')+':/opt/m5stack/lib:/opt/lib:/usr/local/m5stack/lib')
    self.proc=subprocess.Popen([str(BASE_HOME/'bin/llm_whisper-1.8')],stdin=subprocess.DEVNULL,cwd=str(BASE_HOME),env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
    end=time.monotonic()+10
    while not Path('/tmp/rpc.whisper').exists():
@@ -144,25 +167,29 @@ class WhisperASR:
    if not verified:raise RuntimeError('Whisper decoder warm-up timed out')
    self.warm_seconds=time.monotonic()-warm_started
    self.warmed=True
-   self.ready.set();self._status();previous='';previous_epoch=None
+   self.ready.set();self._status();previous='';previous_epoch=None;held_language=None
+   def decode(pcm,kind=0,language=0):
+    tasks.select(kind,language);pub.send(pcm);deadline=time.monotonic()+60
+    while time.monotonic()<deadline and not self.stop.is_set():
+     if self.proc.poll() is not None:raise RuntimeError('Whisper process stopped')
+     if not pull.readable(100):continue
+     value=json.loads(pull.recv())
+     if value.get('work_id')!=task or value.get('object')!='asr.utf-8':continue
+     if value.get('error',{}).get('code')!=0 or not isinstance(value.get('data'),str):raise RuntimeError('Whisper returned invalid recognition')
+     return value['data'].strip(),tasks.result(kind) if kind else {}
+    raise RuntimeError('Whisper transcription timed out')
    while not self.stop.is_set():
-    try:epoch,pcm,overlap=self.jobs.get(timeout=.1)
+    try:epoch,pcm,overlap,multilingual=self.jobs.get(timeout=.1)
     except queue.Empty:continue
     if epoch!=self.epoch:continue
     if pcm is None:self.finished.set();continue
-    if previous_epoch!=epoch:previous='';previous_epoch=epoch
-    self.busy=True;self._status();start=time.monotonic();pub.send(pcm);end=start+60;reply=None
-    while time.monotonic()<end and not self.stop.is_set():
-     if self.proc.poll() is not None:raise RuntimeError('Whisper process stopped')
-     if not pull.readable(100):continue
-     candidate=json.loads(pull.recv())
-     if candidate.get('work_id')==task and candidate.get('object')=='asr.utf-8':reply=candidate;break
-    if self.stop.is_set():break
-    if reply is None:raise RuntimeError('Whisper transcription timed out')
-    if reply.get('error',{}).get('code')!=0 or not isinstance(reply.get('data'),str):raise RuntimeError('Whisper returned invalid recognition')
-    text=reply['data'].strip();text=re.sub(r'\.{2,}$','.',text);text=dedupe(previous,text) if overlap else text
+    if previous_epoch!=epoch:previous='';previous_epoch=epoch;held_language=None
+    self.busy=True;self._status();start=time.monotonic()
+    if multilingual:text,metadata,held_language=multilingual_decode(pcm,decode,held_language)
+    else:text,metadata=decode(pcm)
+    text=re.sub(r'\.{2,}$','.',text);text=dedupe(previous,text) if overlap else text
     self.last_decode=time.monotonic()-start;self.count+=1;self.busy=False
-    if epoch==self.epoch and re.search(r'[A-Za-z0-9]',text):self.outputs.put((epoch,text));previous=(previous+' '+text).strip()[-1200:]
+    if epoch==self.epoch and any(c.isalnum() for c in text):self.outputs.put((epoch,text,metadata));previous=(previous+' '+text).strip()[-1200:]
     self._status()
   except Exception as exc:self.failure=type(exc).__name__+': '+str(exc)[:120];self.ready.set();self.finished.set();self._status()
   finally:
@@ -175,6 +202,9 @@ class WhisperASR:
    pub.close();pull.close();ctx.close();self.busy=False;self._status()
    for name in (route,rpc,feed):
     try:Path(name[6:]).unlink()
+    except FileNotFoundError:pass
+   for name in (control,report):
+    try:Path(name).unlink()
     except FileNotFoundError:pass
  def close(self):
   self.stop.set();self.abort()

@@ -58,22 +58,19 @@ a short Muse request that may count toward the account’s allowance. A failed o
 exhausted Muse session leaves the local estimate available with its last sync date.
 The Gadget SDK does not document a direct consumer allowance endpoint.
 
-## Legacy Windows helper setup
+## Retired PC/browser checking
 
-Use only one usage helper per Module. Existing installations should keep their working
-helper; do not register a second copy alongside it.
+The Chrome extension, native messaging host, PC check queue and USB calibration
+commands are retired. Current firmware uses the paired Wi-Fi check above.
+Remove the old Muse Device Usage Check extension if it remains installed; leave
+unrelated browser extensions and USB/display software alone. Historical backups
+are recovery material, not installation instructions.
 
-1. In Chrome's Extensions page, enable Developer mode and load `integrations/chrome`
-   as an unpacked extension. Note its extension ID.
-2. In a Visual Studio C/C++ developer shell with Python installed, preview registration:
-   `python tools/setup_chrome_helper.py --extension-id YOUR_EXTENSION_ID --adb PATH_TO_EXISTING_ADB_EXE`.
-3. Review the preview, then repeat with `--register` to create a local native launcher
-   and register its per-user Chrome host. Configuration stays in ignored `private/`.
-4. On editions through 0.5.11, sign into Muse in Chrome yourself, connect the
-   Module's data port, and use Sync via PC. Check the success result and timestamp.
-
-Registration does not load extensions, sign in, start ADB or change SuperDisplay.
-This portable helper source has not undergone a separate fresh-PC installation test.
+An optional desktop alert monitor can read the last confirmed device observation
+while the Module is connected. It must use the confirmed percentage, not the
+estimate, and must leave its last good reading intact while disconnected. It does
+not perform the device's check, and desktop monitoring cannot run with the PC off.
+The device's independent Wi-Fi refresh continues while it is online and idle.
 
 The UI disables repeated requests while checking, uses a generous timeout, and offers
 Retry when confirmation does not arrive. “Synced successfully” follows a verified applied

@@ -15,8 +15,11 @@
  */
 
 #pragma once
+void muse_settings_ui_open_story(void);
 
 #include <stdbool.h>
+void muse_settings_ui_open_live(void);
+void muse_settings_ui_open_updates(void);
 
 #include "lvgl.h"
 
@@ -28,10 +31,22 @@
 
 void muse_settings_ui_build(lv_obj_t *tile);
 void muse_settings_ui_open_sound(void);
+void muse_settings_ui_open_muse(void);
+void muse_settings_ui_open_muse_wake(void);
+void muse_settings_ui_open_offline(void);
+bool muse_settings_ui_offline_active(void);
+void muse_settings_ui_offline_ptt(bool down);
+#if CONFIG_MUSE_MODULE_LLM && LV_USE_SNAPSHOT
+void muse_settings_ui_bench_offline(int action);
+#endif
+#if CONFIG_MUSE_MODULE_LLM && LV_USE_SNAPSHOT
+void muse_settings_ui_bench_wake(int action);
+#endif
 void muse_settings_ui_open_commands(void);
 void muse_settings_ui_open_startup(void);
 #if LV_USE_SNAPSHOT
 void muse_settings_ui_bench_startup(bool on);
+void muse_settings_ui_bench_text(int variant);
 #endif
 void muse_settings_ui_open_home(void);
 void muse_settings_ui_open_weather(void);
@@ -56,3 +71,6 @@ void muse_settings_ui_bench_speed(void);
 #endif
 
 void muse_settings_ui_transport_visible(bool visible);
+
+/* LVGL task only: release idle offline sibling pages before full-screen dictation. */
+void muse_settings_ui_transcribe_handoff(void);
