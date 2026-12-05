@@ -61,3 +61,15 @@ static inline const char *muse_transcribe_cue_name(muse_transcribe_cue_t cue) {
   return (unsigned)cue < sizeof(names) / sizeof(names[0]) ? names[cue]
                                                           : "error";
 }
+
+/* The header delegates to the same guarded Record/Save actions as the footer. */
+static inline unsigned muse_transcribe_cue_action(muse_transcribe_cue_t cue) {
+  if (cue == MUSE_CUE_READY || cue == MUSE_CUE_SAVED) return 1;
+  if (cue == MUSE_CUE_LISTENING) return 2;
+  return 0;
+}
+static inline unsigned muse_transcribe_input_level(bool live, float db) {
+  if (!live || !(db > -65.f)) return 0;
+  if (db >= -10.f) return 100;
+  return (unsigned)((db + 65.f) * (100.f / 55.f));
+}

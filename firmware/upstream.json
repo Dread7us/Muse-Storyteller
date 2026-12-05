@@ -36,7 +36,7 @@
     },
     "esp32/components/muse/muse_chat_session.cpp": {
       "base_sha256": "b14e33c6277fd28c583f61a2676d1c97280af1e17f78ad9df3441f266332265b",
-      "overlay_sha256": "0651917c546c58c4592e72c5d1c8512d2e68345b5e737726f2ec940157a685ba"
+      "overlay_sha256": "d179c74c360061c9a56fca4e6b5b455943aa6c12a42a1cfe3d2e5453bba237ab"
     },
     "esp32/components/muse/muse_conversation.c": {
       "base_sha256": null,
@@ -64,7 +64,7 @@
     },
     "esp32/components/muse/muse_memory.c": {
       "base_sha256": null,
-      "overlay_sha256": "bf8217708c54a0932cc6c8adf7afbc549310d25a530065890e96f79801f10429"
+      "overlay_sha256": "5339ae814116cf08245fb9e2de132367768c5bcb84e0a1d8c0902e7039fa36e8"
     },
     "esp32/components/muse/muse_memory.h": {
       "base_sha256": null,
@@ -140,7 +140,7 @@
     },
     "esp32/components/muse/muse_ui.c": {
       "base_sha256": "659b8c307b1fef346015d501f1edd956f5ece70fc73128454bade5549a549d07",
-      "overlay_sha256": "beccaf75d503a8240f578770b95a6b42b85dfe534c90bd55e3bd22dc4928952f"
+      "overlay_sha256": "c5ce894a1ceb26a11df9371243d9ccfa005237a8f0e7e0fe7361187827d41b9b"
     },
     "esp32/components/muse/muse_ui.h": {
       "base_sha256": "17e3fe584c22b46bb5f68101a377a38c8a1c263c55cce6e7f7f84a3c0e78f10c",
@@ -208,7 +208,7 @@
     },
     "esp32/components/muse/muse_storyteller_version.h": {
       "base_sha256": null,
-      "overlay_sha256": "c980d3ae715719447cb6603cb749085a4e2318c31046e0ff2cb9cb0b23ac7097"
+      "overlay_sha256": "e198989bf6703f4b6f073942db13430c155edfc78239b4ae8411d508b95a394a"
     },
     "esp32/components/muse/muse_startup.h": {
       "base_sha256": null,
@@ -324,7 +324,7 @@
     },
     "esp32/main/muse_story.c": {
       "base_sha256": null,
-      "overlay_sha256": "e41a1d594ff3fe6308a6aacb54a099d3527c14764d1502ee7be9f5ed18d780e5"
+      "overlay_sha256": "d359226eb9fdd7d9de4789ad5c2c9d18e3123db48a993e664af007533063afc0"
     },
     "esp32/components/muse/muse_story.h": {
       "base_sha256": null,
@@ -332,7 +332,7 @@
     },
     "esp32/components/muse/muse_story_graphics.c": {
       "base_sha256": null,
-      "overlay_sha256": "d52f2478eb56ca781cbfdb7d4b73501983406c18df615494db0f428bd6bbd026"
+      "overlay_sha256": "215486de1e3cbc7fbe1381e0ddbd370bfa657bfefd1cc56fa578f572fef43482"
     },
     "esp32/components/muse/muse_story_graphics.h": {
       "base_sha256": null,
@@ -412,15 +412,15 @@
     },
     "esp32/components/muse/muse_transcribe_ui.inc": {
       "base_sha256": null,
-      "overlay_sha256": "5585bfb55af39da07822b1db7af561da87ddcf8c496ca174438f5a2096b7c388"
+      "overlay_sha256": "07d953ca4f1655577169b891a4b7472f954a38bd85d6d29ef45bc5b05806fdc6"
     },
     "esp32/components/muse/muse_transcribe_cue.h": {
       "base_sha256": null,
-      "overlay_sha256": "bfd5e668ed2bcba4bbb48412bbc3fa89395bc44fbde31f08dd3362db3d8ad17b"
+      "overlay_sha256": "87e0d7a1a7a83179ad322d3bf25b463806638f1628f7f9c23a1a7407c3779e48"
     },
     "esp32/components/muse/muse_reader_visibility_ui.inc": {
       "base_sha256": null,
-      "overlay_sha256": "b259ec834a2816d3718f293210567dc9ccb96321ae6f4335cf805f1ba514d755"
+      "overlay_sha256": "2019085f5af3b15815ee9037352ab6b6fa6dd95e14b45a8a4726aabd4d27675e"
     }
   }
 }

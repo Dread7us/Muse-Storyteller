@@ -1852,6 +1852,8 @@ static void message_done(int i, const char *final_text)
     if(s_turn.native_direct&&!m.len){turn_fail("MUSE SENT NO READABLE TEXT");return;}
     const char *conversation_text = final_text && final_text[0] ? final_text :
         (s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr);
+    // A story cover must not wait for audio verification or reader insertion.
+    if (conversation_text) muse_story_text(conversation_text);
     if (conversation_text) muse_notifications_own_reply(m.id,conversation_text);
     if (conversation_text && !s_turn.native_job[0]) m.conversation_id = s_bench_reply?muse_conversation_add_transient(false,conversation_text):muse_conversation_add(false, conversation_text);
     if(m.len && m.len<TEXT_MAX && s_turn.texts)s_can_restart=true;

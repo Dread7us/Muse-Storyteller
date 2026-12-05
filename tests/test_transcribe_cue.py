@@ -37,6 +37,20 @@ int main(int argc,char **argv){
  }else if(!strcmp(argv[1],"wifi")){
    x.wifi=true;x.recording=true;x.capture_live=true;x.fresh=true;
    assert(muse_transcribe_cue(x)==MUSE_CUE_WIFI);
+ }else if(!strcmp(argv[1],"touch")){
+   for(unsigned cue=0;cue<=MUSE_CUE_ERROR;cue++){
+     unsigned action=muse_transcribe_cue_action((muse_transcribe_cue_t)cue);
+     assert(action==(cue==MUSE_CUE_READY||cue==MUSE_CUE_SAVED?1u:cue==MUSE_CUE_LISTENING?2u:0u));
+   }
+ }else if(!strcmp(argv[1],"level")){
+   assert(muse_transcribe_input_level(false,-10.f)==0);
+   assert(muse_transcribe_input_level(true,-80.f)==0);
+   assert(muse_transcribe_input_level(true,-65.f)==0);
+   assert(muse_transcribe_input_level(true,-40.f)>40);
+   assert(muse_transcribe_input_level(true,-40.f)<50);
+   assert(muse_transcribe_input_level(true,-10.f)==100);
+   assert(muse_transcribe_input_level(true,0.f)==100);
+   unsigned last=0;for(int db=-64;db<=0;db++){unsigned n=muse_transcribe_input_level(true,(float)db);assert(n>=last&&n<=100);last=n;}
  }else assert(0);
  return 0;
 }
@@ -59,3 +73,6 @@ class TranscribeCue(unittest.TestCase):
  def test_missing_or_stale_frames_request_a_mic_check(self):self.run_case('stale')
  def test_idle_level_monitor_is_not_a_recording(self):self.run_case('idle')
  def test_offline_handoff_does_not_claim_readiness(self):self.run_case('wifi')
+
+ def test_header_actions_are_disabled_during_handoffs_saving_and_readback(self):self.run_case('touch')
+ def test_input_level_is_bounded_monotonic_and_zero_without_live_capture(self):self.run_case('level')

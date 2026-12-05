@@ -155,10 +155,10 @@ static bool same_story(const char *a,const char *b){
  size_t n=strlen(a),m=strlen(b);while(n&&isspace((unsigned char)a[n-1]))n--;while(m&&isspace((unsigned char)b[m-1]))m--;
  return n==m&&!memcmp(a,b,n);
 }
-static void worker(void *unused){
- (void)unused;uint32_t gen=0,revision=0;muse_story_plan plan={0};
+static void worker(void *buffer){
+ uint32_t gen=0,revision=0;muse_story_plan plan={0};
  uint8_t *images[4]={0};size_t sizes[4]={0};char job[25]={0};
- char *text=heap_caps_calloc(8193,1,CAPS);unsigned shown=99,shown_ready=0;bool active=false,terminal=false;
+ char *text=buffer;unsigned shown=99,shown_ready=0;bool active=false,terminal=false;
  int64_t next_check=0,expires=0;
  for(;;){
   vTaskDelay(pdMS_TO_TICKS(120));
@@ -224,11 +224,22 @@ static bool init(void){
  if(!s_lock)s_lock=xSemaphoreCreateMutexStatic(&s_lock_storage);
  if(!s.text)s.text=heap_caps_calloc(8193,1,CAPS);
  if(!s.text)return false;
- /* The network worker needs its original DMA reserve. Local, allocation-free
-  * drawing below does not need a network task or an internal-RAM stack. */
- if(!room(16384)||!transport_room())return true;
- if(xTaskCreateWithCaps(worker,"story-art",8192,NULL,1,NULL,CAPS)!=pdPASS)return true;
- s_started=true;return true;
+ return true;
+}
+/* Display-task owner, retried later when audio releases scarce transport RAM.
+ * A failed first admission must not permanently disable native illustrations.
+ * Allocate the worker's input before starting it, so OOM retains local frames. */
+static void worker_start(void){
+ static int64_t retry_at;
+ int64_t now=esp_timer_get_time();
+ if(s_started||!s_lock||!s.text||muse_settings_story_art()!=2||now<retry_at)return;
+ LOCK();bool wanted=s.requested&&s.text[0]&&s.job[0];UNLOCK();
+ if(!wanted)return;
+ retry_at=now+2000000;
+ if(!room(16384)||!transport_room()||!audio_first())return;
+ char *text=heap_caps_calloc(8193,1,CAPS);if(!text)return;
+ if(xTaskCreateWithCaps(worker,"story-art",8192,text,1,NULL,CAPS)!=pdPASS){free(text);return;}
+ s_started=true;
 }
 void muse_story_begin(const char *job,bool requested){
  if(!init())return;
@@ -238,7 +249,14 @@ void muse_story_begin(const char *job,bool requested){
  if(s.pending)free(s.frame.pixels);
  memset(&s.frame,0,sizeof(s.frame));s.frame.generation=s.generation;s.pending=true;UNLOCK();
 }
-void muse_story_text(const char *text){if(!s_lock||!s.text||!text||strlen(text)>8192)return;LOCK();if(s.requested&&strcmp(s.text,text)){strlcpy(s.text,text,8193);s.revision++;}UNLOCK();}
+void muse_story_text(const char *text){
+ if(!s_lock||!s.text||!text)return;
+ size_t n=strlen(text);
+ if(n>8192){n=8192;while(n&&((unsigned char)text[n]&0xc0)==0x80)n--;}
+ LOCK();
+ if(s.requested&&(strlen(s.text)!=n||memcmp(s.text,text,n))){memcpy(s.text,text,n);s.text[n]=0;s.revision++;}
+ UNLOCK();
+}
 void muse_story_seek(size_t byte){if(!s_lock||!s.text)return;LOCK();if(s.last_word!=byte){s.last_word=byte;s.seek=byte;}UNLOCK();}
 void muse_story_next(void){if(!s_lock||!s.text)return;LOCK();muse_story_plan plan;muse_story_plan_build(&plan,s.text);if(plan.count)s.seek=plan.cues[(s.shown+1)%plan.count];UNLOCK();}
 void muse_story_clear(void){if(!s_lock||!s.text)return;muse_story_begin("",false);}
@@ -270,7 +288,7 @@ static void local_frame(void){
   if(ready){shown=scene;ESP_LOGI("muse_story","Local PSRAM frame prepared in %u ms",(unsigned)((esp_timer_get_time()-started)/1000));}
  }
 }
-bool muse_story_take_frame(muse_story_frame *out){if(!s_lock||!s.text||!out)return false;local_frame();LOCK();bool yes=s.pending;if(yes){*out=s.frame;s.pending=false;s.frame.pixels=NULL;}UNLOCK();return yes;}
+bool muse_story_take_frame(muse_story_frame *out){if(!s_lock||!s.text||!out)return false;worker_start();local_frame();LOCK();bool yes=s.pending;if(yes){*out=s.frame;s.pending=false;s.frame.pixels=NULL;}UNLOCK();return yes;}
 void muse_story_diagnostic(unsigned *generation,unsigned *scene,unsigned *ready,unsigned *phase){
  *generation=*scene=*ready=*phase=0;if(!s_lock||!s.text)return;LOCK();*generation=s.generation;*scene=s.shown;*ready=s.ready;*phase=s.phase;UNLOCK();
 }

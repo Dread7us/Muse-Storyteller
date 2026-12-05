@@ -69,6 +69,8 @@ static bool call_busy=false;
 static bool muse_voice_call_busy(){return call_busy;}
 static void muse_notifications_receive(const cJSON*,bool foreground){if(!foreground)background_updates++;}
 static void muse_notifications_own_reply(const char*,const char*){own_replies++;}
+static std::string artwork_text;
+static void muse_story_text(const char *text){artwork_text=text;}
 enum {MUSE_CHAT_WAIT_NONE,MUSE_CHAT_WAIT_ACCEPTED,MUSE_CHAT_WAIT_WORKING,MUSE_CHAT_WAIT_CHECKING,MUSE_CHAT_WAIT_RECONNECTING,K_CHAT_HISTORY,MUSE_HATCH_UNTESTED};
 static int s_chat_wait=MUSE_CHAT_WAIT_NONE;
 static int64_t s_auto_backoff_us=5000000,s_auto_next_us=0;
@@ -129,6 +131,7 @@ int main(int argc,char **argv){assert(argc==2);std::string c=argv[1];reset();
  else if(c=="failed"){ack();work(true,"root","running");work(true,"root","failed");clock_us=4000000;check_turn();assert(!completed&&failure=="MUSE TASK FAILED - CHECK CHAT");}
  else if(c=="deadline"){ack();work(true,"root","running");clock_us=TEXT_TURN_CAP_US+1;check_turn();assert(!completed&&failure=="MUSE TASK TIMED OUT");}
  else if(c=="queued_final"){ack();s_turn.msgs[0].tts=TTS_QUEUED;clock_us=61000000;check_turn();assert(!completed&&failure.empty());}
+ else if(c=="art_before_audio"){strcpy(s_turn.native_job,"pending-native-job");message_done(0,"The girl crossed the moonlit forest.");assert(artwork_text=="The girl crossed the moonlit forest."&&!conversations);}
  else if(c=="revision"){ack();strcpy(s_turn.msgs[0].external_key,"old");message_done(0,"The completed result is here.");assert(std::string(text_storage)=="The completed result is here."&&s_turn.msgs[0].tts==TTS_QUEUED&&!s_turn.msgs[0].external_key[0]&&conversations==1);}
  else if(c=="duplicate"){ack();message_done(0,"I am working.");assert(s_turn.msgs[0].tts==TTS_FINISHED&&!conversations);}
  else if(c=="active_revision"){ack();s_turn.tts_msg=0;s_turn.msgs[0].tts=TTS_ACTIVE;message_done(0,"The completed result is here.");assert(std::string(text_storage)=="I am working."&&s_pending_reply_msg==0);drain(MUSE_MODULE_LLM_PLAYBACK_DONE);assert(std::string(text_storage)=="The completed result is here."&&s_turn.msgs[0].tts==TTS_QUEUED&&s_pending_reply_msg==-1);}
@@ -201,6 +204,7 @@ class TaskLifecycle(unittest.TestCase):
         if result.returncode:raise RuntimeError(result.stdout+result.stderr)
     def run_case(self,name):subprocess.run([str(self.exe),name],check=True,capture_output=True,text=True)
     def test_restart_resumes_the_section_producer_as_well_as_audio(self):self.run_case('section_restart')
+    def test_story_text_reaches_artwork_before_native_audio_or_reader_insertion(self):self.run_case('art_before_audio')
     def test_work_survives_more_than_twenty_seconds_after_ack(self):self.run_case('busy_gap')
     def test_idle_activity_cannot_finish_running_task(self):self.run_case('idle_activity')
     def test_child_task_completion_preserves_root(self):self.run_case('children')

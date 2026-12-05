@@ -19,10 +19,10 @@ RULES={
 
 # Exact publication allowlist: reviewed device UI only, no account or transcript data.
 REVIEWED_SCREENSHOTS={
-    'docs/assets/screenshots/story-reader.png': 'bbeaa127db443487d81e2c3c3f94b94bf22e7f63785e3de8f0398ed3aa3db2a7',
-    'docs/assets/screenshots/story-artwork.png': '99c497763c1db98570ceb6ad3d16bb6eabb6bb7b51fbffd417eb861cee8adb70',
-    'docs/assets/screenshots/offline-listening.png': '04489450dfdf073e4b09c38c276a62a4e8fc2a6c46f8a3fd4a7e3ad61bfea140',
-    'docs/assets/screenshots/offline-ready.png': '5881206e94023c7823ac0d1f426afe09d3d083cb44d55a64d912bbd5ee3b3367',
+    'docs/assets/screenshots/story-reader.png': '10591658ba619eacc1654e4a2e068864dc49319f2fa85d9b131a78b62909c042',
+    'docs/assets/screenshots/story-artwork.png': 'd46a80b2e4864eda7040e97b110ff72ec6f79fcc39a829a8dd676175f4db3b87',
+    'docs/assets/screenshots/offline-listening.png': '51c48dddfa42fcfc1c1e1a7d03579191bc3ff9a77d599d23849d937e9e291a29',
+    'docs/assets/screenshots/offline-ready.png': 'b3536c8261a7843d3801aeb282ca095d58fbac6dd29fcc69c12292167052d856',
     'docs/assets/screenshots/idle.png': '71bd26e1215db102a7318db67b0008c5c2f7859f94b7a6add00bb8f905ca3b21',
     'docs/assets/screenshots/splash.png': 'befdcbc1c8cd59c5829ce382d5562a95ec0fbbe286bc21a3044debe1f5565286',
     'docs/assets/screenshots/voice-commands.png': '9b4bd853b37e6458861eeb708efa1972efdd1ca42268174ea308f6e48c15c47f',

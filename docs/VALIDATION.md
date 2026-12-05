@@ -4,6 +4,16 @@ Development reference: one physical Core2 v1.1 + Module LLM stack, tested during
 October–December 2026. These statements describe observed development checks, not
 certification of every installation or a promise about all future upstream versions.
 
+## Edition 0.17.4 — Input feedback and collapsed captions
+
+- All 349 source tests passed on Python 3.12 in isolated Linux. All 52 affected native Windows cases, including the caption-API regression, also passed. The ESP-IDF 6.0.1 application build passed. A real 0.17.3 replay exposed a null text-layout-options pointer in the new caption width call; the captured panic decoded to that call. Edition 0.17.4 supplies initialized LVGL attributes, and its new executable regression checks that contract.
+- The 0.17.3 microphone check verified actual changing input levels, capture, Save and a blank New view. The existing two owner recordings were reviewed privately to address the misleading non-interactive header, unwanted initial text and input visibility. Public files contain none of those transcripts.
+- A real short request containing “creepy pasta” displayed an illustration on 0.17.3. The missing wording variants and audio-verification dependency are repaired; a deferred native-art worker also retries resource admission without lowering its memory reserve. This is not a guarantee that a provider will finish generating native images or that every request will receive one.
+
+- The final 0.17.4 application passed guarded application-only write/readback and boot verification with saved sign-in and Aria/60% retained. The real microphone check invoked the actual header Record/Save click handlers through LVGL events, observed changing input levels, and verified a blank New view. This was an automated callback check, not an owner finger test.
+- The physical caption check passed while narration advanced with the reader collapsed. Paused restoration selected the current word; Resume, Stop and Restart passed, including another collapsed playback. No CPU fault was observed during the repaired sequence. Screenshots were captured and visually reviewed. The cached test cover is not evidence of a fresh native generation job completing.
+- The two short automated microphone sessions were archived separately from the recording list. All pre-existing original transcript/language hashes and Module runtime hashes matched; the archive passed SQLite integrity. The reference device was returned to normal Muse operation with recording and playback stopped. SuperDisplay's service remained running; this update changed no ADB routing, driver, service, pairing, voice model or volume preference.
+
 ## Publication checks — 0.17.2
 
 - The complete final source suite passed **341 tests** on Python 3.12 in an isolated Linux container, including the native C/C++ checks skipped on Windows. The file-batch host harness now includes the production diagnostics header and its existing non-device stubs. The settings-worker harness gives its string-copy stub a distinct name to avoid colliding with newer libc declarations. No test assertions were removed.

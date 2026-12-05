@@ -25,7 +25,10 @@ static char s_transcribe_notice[96];
 static lv_obj_t *s_transcribe_cue_box, *s_transcribe_cue_title;
 static lv_obj_t *s_transcribe_cue_icon, *s_transcribe_cue_symbol,
     *s_transcribe_cue_mic;
-static lv_obj_t *s_transcribe_wave[6];
+static lv_obj_t *s_transcribe_wave[12], *s_transcribe_input_label;
+static unsigned s_transcribe_levels[12];
+static void transcribe_action(int action);
+static void transcribe_cue_clicked(lv_event_t *e);
 static muse_transcribe_cue_t s_transcribe_cue_state;
 static uint32_t s_transcribe_rec_seen, s_transcribe_rec_at, s_transcribe_cue_at;
 static bool s_transcribe_fresh, s_transcribe_finish_requested;
@@ -46,6 +49,9 @@ static void transcribe_cue_build(void) {
   s_transcribe_cue_box =
       transcribe_shape(s_transcribe_root, 6, 33, s_w - 12, 48, 11);
   lv_obj_set_style_border_width(s_transcribe_cue_box, 1, 0);
+  lv_obj_add_flag(s_transcribe_cue_box, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(s_transcribe_cue_box, transcribe_cue_clicked, LV_EVENT_CLICKED, NULL);
+  lv_obj_set_style_border_width(s_transcribe_cue_box, 2, LV_STATE_PRESSED);
   s_transcribe_cue_icon =
       transcribe_shape(s_transcribe_cue_box, 6, 5, 38, 38, 19);
   s_transcribe_cue_mic = lv_obj_create(s_transcribe_cue_icon);
@@ -68,16 +74,25 @@ static void transcribe_cue_build(void) {
   s_transcribe_cue_title =
       make_label(s_transcribe_cue_box, &lv_font_montserrat_16, 0xf5edff);
   lv_obj_set_pos(s_transcribe_cue_title, 52, 5);
-  lv_obj_set_width(s_transcribe_cue_title, s_w - 116);
+  lv_obj_set_width(s_transcribe_cue_title, s_w - 126);
+  lv_obj_remove_flag(s_transcribe_cue_title, LV_OBJ_FLAG_CLICKABLE);
   lv_label_set_long_mode(s_transcribe_cue_title, LV_LABEL_LONG_MODE_CLIP);
   s_transcribe_status =
       make_label(s_transcribe_cue_box, &lv_font_montserrat_14, 0xd3c8e8);
   lv_obj_set_pos(s_transcribe_status, 52, 27);
-  lv_obj_set_width(s_transcribe_status, s_w - 76);
+  lv_obj_set_width(s_transcribe_status, s_w - 132);
+  lv_obj_remove_flag(s_transcribe_status, LV_OBJ_FLAG_CLICKABLE);
   lv_label_set_long_mode(s_transcribe_status, LV_LABEL_LONG_MODE_DOTS);
-  for (unsigned i = 0; i < 6; i++)
+  for (unsigned i = 0; i < 12; i++) {
     s_transcribe_wave[i] = transcribe_shape(s_transcribe_cue_box,
-                                            s_w - 56 + (int)i * 6, 10, 3, 6, 2);
+                                            s_w - 71 + (int)i * 4, 14, 2, 3, 1);
+    s_transcribe_levels[i] = 0;
+  }
+  s_transcribe_input_label = make_label(s_transcribe_cue_box, &lv_font_montserrat_14, 0xd3c8e8);
+  lv_obj_set_pos(s_transcribe_input_label, s_w - 76, 29);
+  lv_obj_set_width(s_transcribe_input_label, 58);
+  lv_obj_set_style_text_align(s_transcribe_input_label, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_remove_flag(s_transcribe_input_label, LV_OBJ_FLAG_CLICKABLE);
   s_transcribe_meter = lv_bar_create(s_transcribe_cue_box);
   lv_obj_remove_style_all(s_transcribe_meter);
   lv_obj_set_pos(s_transcribe_meter, 52, 44);
@@ -133,35 +148,21 @@ static void transcribe_cue_update(const muse_recorder_view_t *v,
   bool changed = cue != s_transcribe_cue_state;
   s_transcribe_cue_state = cue;
   s_transcribe_cue_at = now;
-  if (changed && !s_transcribe_blank && !s_transcribe_wait_page &&
-      !s_conversation_text[0] && !v->text[0]) {
-    if (cue == MUSE_CUE_LISTENING)
-      conversation_render(
-          "**Listening to you**\n\nSpeak naturally. You can keep talking while "
-          "phrases are processed.\n\nTap Save when you finish.");
-    else if (cue == MUSE_CUE_SAVING)
-      conversation_render("**Finishing your words**\n\nPlease wait while the "
-                          "last phrase is saved.");
-    else if (cue == MUSE_CUE_READY && !v->lines)
-      conversation_render(
-          "**No words recognized**\n\nYour session is saved. Tap Record to try "
-          "again, and wait for green SPEAK NOW.");
-  }
   uint32_t accent = 0xc3a0ff, bg = 0x251a37;
   const char *title = "READY TO RECORD", *icon = LV_SYMBOL_OK;
   char detail[96];
-  strlcpy(detail, "Tap Record; wait for SPEAK NOW", sizeof(detail));
+  strlcpy(detail, "Tap here to record", sizeof(detail));
   switch (cue) {
   case MUSE_CUE_LISTENING:
     accent = 0x69f0c2;
     bg = 0x10302c;
     title = "SPEAK NOW";
     if (v->decoding || v->queued)
-      snprintf(detail, sizeof(detail), "Listening / %u pending / %u saved",
-               v->queued + (v->decoding ? 1 : 0), v->lines);
+      snprintf(detail, sizeof(detail), "Tap here to save / %u pending",
+               v->queued + (v->decoding ? 1 : 0));
     else
-      snprintf(detail, sizeof(detail), "Listening / %u:%02u / %u saved",
-               v->seconds / 60, v->seconds % 60, v->lines);
+      snprintf(detail, sizeof(detail), "Tap here to save / %u:%02u",
+               v->seconds / 60, v->seconds % 60);
     break;
   case MUSE_CUE_STARTING:
     title = "WAIT / STARTING MIC";
@@ -262,22 +263,24 @@ static void transcribe_cue_update(const muse_recorder_view_t *v,
     lv_obj_set_style_bg_color(part, lv_color_hex(accent), 0);
     lv_obj_set_style_border_color(part, lv_color_hex(accent), 0);
   }
-  static const int shape[6] = {7, 13, 21, 17, 11, 6};
-  int level = (int)((st->mic_db + 65.f) * 2.2f);
-  level = LV_MAX(0, LV_MIN(100, level));
-  bool moving = cue == MUSE_CUE_LISTENING || cue == MUSE_CUE_SPEAKING ||
-                cue == MUSE_CUE_STARTING || cue == MUSE_CUE_PREPARING ||
-                cue == MUSE_CUE_SAVING;
-  for (unsigned i = 0; i < 6; i++) {
-    int height = cue == MUSE_CUE_LISTENING ? 3 + shape[i] * level / 100
-                 : moving                  ? shape[(i + now / 170) % 6]
-                                           : 4;
+  bool input = cue == MUSE_CUE_LISTENING;
+  unsigned level = muse_transcribe_input_level(input, st->mic_db);
+  if (!input || changed) memset(s_transcribe_levels, 0, sizeof(s_transcribe_levels));
+  memmove(s_transcribe_levels, s_transcribe_levels + 1, 11 * sizeof(unsigned));
+  s_transcribe_levels[11] = level;
+  uint32_t sound_color = level >= 95 ? 0xffa077 : level < 25 ? 0x9cc3bc : 0x69f0c2;
+  for (unsigned i = 0; i < 12; i++) {
+    int height = input ? 3 + (int)(s_transcribe_levels[i] * 21 / 100) : 3;
     lv_obj_set_height(s_transcribe_wave[i], height);
     lv_obj_set_y(s_transcribe_wave[i], 16 - height / 2);
-    lv_obj_set_style_bg_color(s_transcribe_wave[i], lv_color_hex(accent), 0);
-    lv_obj_set_style_bg_opa(s_transcribe_wave[i],
-                            moving ? LV_OPA_COVER : LV_OPA_30, 0);
+    lv_obj_set_style_bg_color(s_transcribe_wave[i], lv_color_hex(sound_color), 0);
+    lv_obj_set_style_bg_opa(s_transcribe_wave[i], input ? LV_OPA_COVER : LV_OPA_30, 0);
   }
+  const char *input_label = !input ? "Mic off" : level >= 95 ? "Loud" : level < 25 ? "Quiet" : "Good";
+  if (strcmp(lv_label_get_text(s_transcribe_input_label), input_label))
+    lv_label_set_text(s_transcribe_input_label, input_label);
+  lv_obj_set_style_text_color(s_transcribe_input_label, lv_color_hex(input ? sound_color : 0xc6b9dc), 0);
+  lv_obj_set_state(s_transcribe_cue_box, LV_STATE_DISABLED, !muse_transcribe_cue_action(cue));
   lv_obj_set_flag(s_transcribe_meter, LV_OBJ_FLAG_HIDDEN,
                   cue != MUSE_CUE_POLISHING || !v->polish_total);
   if (v->polish_total)
@@ -285,6 +288,16 @@ static void transcribe_cue_update(const muse_recorder_view_t *v,
         s_transcribe_meter,
         (int)(100 * LV_MIN(v->polish_done, v->polish_total) / v->polish_total),
         LV_ANIM_OFF);
+}
+static void transcribe_cue_clicked(lv_event_t *e) {
+  (void)e;
+  unsigned action = muse_transcribe_cue_action(s_transcribe_cue_state);
+  if (action) transcribe_action((int)action);
+}
+static void transcribe_header_tap(void) {
+  if (s_transcribe_screen && s_transcribe_cue_box &&
+      !lv_obj_has_state(s_transcribe_cue_box, LV_STATE_DISABLED))
+    lv_obj_send_event(s_transcribe_cue_box, LV_EVENT_CLICKED, NULL);
 }
 static unsigned transcribe_view(void) {
   return s_transcribe_original ? 1 : s_transcribe_raw ? 2 : 0;
@@ -437,12 +450,7 @@ static void transcribe_clear_view(void) {
   s_conversation_follow = true;
   reader_select_start(LV_LABEL_TEXT_SELECTION_OFF);
   reader_select_end(LV_LABEL_TEXT_SELECTION_OFF);
-  conversation_render(
-      "**A fresh offline session**\n\nTap Record, wait for green SPEAK NOW, "
-      "then speak. "
-      "Short phrases appear here as they are processed.\n\nSave finishes the "
-      "last words. Read speaks the English copy. Your earlier sessions are "
-      "kept in Tools.");
+  conversation_render("");
 }
 
 static void transcribe_action(int action) {
@@ -474,7 +482,7 @@ static void transcribe_action(int action) {
     if (s_transcribe_reading)
       muse_module_llm_cancel(s_transcribe_generation);
     transcribe_tools_close();
-  } else if (action == 1 && !v->active && !s_transcribe_reading &&
+  } else if (action == 1 && !v->active && !s_transcribe_starting && !s_transcribe_reading &&
              !muse_wifi_connected()) {
     s_transcribe_original = false;
     s_transcribe_auto = false;
@@ -488,9 +496,7 @@ static void transcribe_action(int action) {
       strlcpy(s_transcribe_notice, "Microphone busy. Finish playback first.",
               sizeof(s_transcribe_notice));
     else {
-      conversation_render(
-          "Starting local microphone...\nWait for green SPEAK NOW, "
-          "then speak naturally.");
+      conversation_render("");
       s_conversation_follow = true;
     }
   } else if (action == 2 && v->active) {
@@ -608,7 +614,10 @@ static bool transcribe_playback_tick(void) {
            s_transcribe_fresh ? "true" : "false");
     fflush(stdout);
   }
-  if (action == 83) {
+  if (action == 87) {
+    s_playback_test_action = -1;
+    transcribe_header_tap();
+  } else if (action == 83) {
     s_playback_test_action = -1;
     transcribe_action(15);
   } else if (action == 84) {
@@ -736,11 +745,6 @@ static void transcribe_tick(void) {
     for (unsigned i = 0; i < 5; i++)
       if (hide[i])
         lv_obj_add_flag(hide[i], LV_OBJ_FLAG_HIDDEN);
-    conversation_render(
-        "**Your private offline workspace**\n\nTap Record, then wait for "
-        "SPEAK NOW. Speak in your language; English appears after each short "
-        "phrase.\n\nSave keeps the original and English text. Read plays the "
-        "English copy with word following. No internet or Muse is used.");
     transcribe_clear_view();
     muse_memory_recorder_action("recpage", 0, 0);
     s_transcribe_poll = esp_timer_get_time() + 1500000;
@@ -756,7 +760,8 @@ static void transcribe_tick(void) {
     lv_obj_set_flag(s_transcribe_polish_cancel, LV_OBJ_FLAG_HIDDEN,
                     !v->polishing);
   }
-  if (s_transcribe_starting && strcmp(v->id, s_transcribe_before_id) &&
+  if (s_transcribe_starting && v->capture_live && v->active &&
+      strcmp(v->id, s_transcribe_before_id) &&
       !strcmp(v->purpose, "transcribe")) {
     s_transcribe_starting = false;
     s_transcribe_blank = false;
@@ -915,7 +920,7 @@ static void transcribe_tick(void) {
   if (strcmp(lv_label_get_text(s_conversation_title), title))
     lv_label_set_text(s_conversation_title, title);
   lv_obj_set_state(s_transcribe_record, LV_STATE_DISABLED,
-                   v->active || s_transcribe_reading || s_transcribe_exit ||
+                   v->active || s_transcribe_starting || s_transcribe_reading || s_transcribe_exit ||
                        muse_wifi_connected() ||
                        st.state != MUSE_MODULE_LLM_READY);
   lv_obj_set_state(s_transcribe_save, LV_STATE_DISABLED,

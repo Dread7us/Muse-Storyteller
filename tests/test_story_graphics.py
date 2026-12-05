@@ -13,6 +13,10 @@ int main(int argc,char **argv){
   assert(muse_story_requested("Tell me a brand-new SCP story."));
   assert(muse_story_requested("A BEDTIME tale, please"));
   assert(!muse_story_requested("What is the history of the library?"));
+  assert(muse_story_requested("Awesome, thank you. Now tell me a creepy pasta."));
+  assert(muse_story_requested("Tell me a scary creep pasta."));
+  assert(muse_story_requested("You forgot the background art. Restart with the art."));
+  assert(!muse_story_requested("What is state of the art speech recognition?"));
   assert(!muse_story_requested("Read my emails"));assert(!muse_story_requested(NULL));
  }else if(!strcmp(argv[1],"plan")){
   char text[8193];strcpy(text,"# The Blue Lantern\n\n");

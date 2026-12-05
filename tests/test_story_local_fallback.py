@@ -31,12 +31,19 @@ HARNESS=r'''
 #define ESP_LOGI(tag,fmt,...) ((void)printf(fmt,__VA_ARGS__))
 static bool s_started,fail_alloc,space=true;
 static int s_lock=1,mode=2;static unsigned allocated,rendered;
-static struct {uint32_t generation,revision;bool requested;char *text;size_t seek;bool pending;muse_story_frame frame;unsigned shown,phase;} s;
+static struct {uint32_t generation,revision;bool requested;char *text;char job[25];size_t seek;bool pending;muse_story_frame frame;unsigned shown,phase;} s;
 static void *heap_caps_malloc(size_t n,unsigned caps){assert(caps==CAPS);allocated++;return fail_alloc?NULL:malloc(n);}
 static void *heap_caps_calloc(size_t n,size_t z,unsigned caps){assert(caps==CAPS);allocated++;return fail_alloc?NULL:calloc(n,z);}
 static bool room(size_t bytes){(void)bytes;return space;}
 static int muse_settings_story_art(void){return mode;}
-static int64_t esp_timer_get_time(void){static int64_t n;n+=1000;return n;}
+static int64_t clock_us;
+static int64_t esp_timer_get_time(void){clock_us+=1000;return clock_us;}
+static bool network_room,task_ok=true;static unsigned worker_starts;
+#define pdPASS 1
+static bool transport_room(void){return network_room;}
+static bool audio_first(void){return true;}
+static void worker(void *arg){(void)arg;}
+static int xTaskCreateWithCaps(void(*fn)(void*),const char *name,unsigned stack,void *arg,int priority,void *handle,unsigned caps){(void)fn;(void)name;(void)stack;(void)priority;(void)handle;assert(caps==CAPS);worker_starts++;if(task_ok)free(arg);return task_ok;}
 static size_t strlcpy(char *out,const char *in,size_t cap){size_t n=strlen(in);if(cap){size_t k=n<cap-1?n:cap-1;memcpy(out,in,k);out[k]=0;}return n;}
 static bool decode(const unsigned char *jpeg,size_t n,uint16_t *pixels){(void)jpeg;(void)n;(void)pixels;assert(0);return false;}
 '''
@@ -45,7 +52,26 @@ int main(int argc,char **argv){
  assert(argc==2);muse_story_frame out={0};
  s.generation=1;s.revision=1;s.requested=true;
  s.text="# The blue lantern\n\nA girl crossed a quiet river beside the forest.\n\nA castle stood beyond the bridge.\n\nAt dawn a mountain village welcomed her.\n\nA boat passed the house by the sea.";
- if(!strcmp(argv[1],"local")){
+ if(!strcmp(argv[1],"worker_retry")){
+  strlcpy(s.job,"1234567890abcdef12345678",sizeof(s.job));
+  assert(muse_story_take_frame(&out)&&out.pixels&&!s_started&&!worker_starts);free(out.pixels);
+  network_room=true;clock_us+=3000000;
+  assert(!muse_story_take_frame(&out)&&s_started&&worker_starts==1);
+  clock_us+=3000000;assert(!muse_story_take_frame(&out)&&worker_starts==1);
+ }else if(!strcmp(argv[1],"worker_oom")){
+  strlcpy(s.job,"1234567890abcdef12345678",sizeof(s.job));network_room=true;fail_alloc=true;
+  assert(!muse_story_take_frame(&out)&&!s_started&&!worker_starts);
+  fail_alloc=false;clock_us+=3000000;
+  assert(!muse_story_take_frame(&out)&&s_started&&worker_starts==1);
+ }else if(!strcmp(argv[1],"long_text")){
+  char *input=malloc(10001);assert(input);memset(input,'a',10000);input[10000]=0;
+  s.text=calloc(8193,1);assert(s.text);
+  memcpy(input+8191,"\xe2\x80\x94",3);
+  muse_story_text(input);assert(strlen(s.text)==8191&&s.revision==2);
+  muse_story_text(input);assert(s.revision==2);
+  assert(muse_story_take_frame(&out)&&out.pixels);free(out.pixels);
+  free(input);free(s.text);
+ }else if(!strcmp(argv[1],"local")){
   assert(muse_story_take_frame(&out)&&out.pixels&&!out.native&&out.generation==1);free(out.pixels);
   unsigned count=allocated;assert(!muse_story_take_frame(&out));assert(allocated==count);
  }else if(!strcmp(argv[1],"scene")){
@@ -80,7 +106,7 @@ class LocalStoryFallback(unittest.TestCase):
   if not cc and not cl:raise unittest.SkipTest('Native C compiler unavailable')
   cls.temp=tempfile.TemporaryDirectory();cls.addClassCleanup(cls.temp.cleanup)
   source=(ROOT/'main/muse_story.c').read_text(encoding='utf8')
-  code=HARNESS+'\n'+'\n'.join(function(source,n) for n in ('publish','local_frame','muse_story_take_frame'))+'\n'+MAIN
+  code=HARNESS+'\n'+'\n'.join(function(source,n) for n in ('publish','muse_story_text','worker_start','local_frame','muse_story_take_frame'))+'\n'+MAIN
   path=Path(cls.temp.name)/'fallback.c';path.write_text(code);cls.exe=path.with_suffix('.exe' if cl else '')
   includes=ROOT/'components/muse';graphics=includes/'muse_story_graphics.c'
   args=[cl,'/nologo','/std:c11','/W4','/WX','/I'+str(includes),str(path),str(graphics),'/Fe:'+str(cls.exe)] if cl else [cc,'-std=c11','-Wall','-Wextra','-Werror','-I',str(includes),str(path),str(graphics),'-lm','-o',str(cls.exe)]
@@ -94,3 +120,7 @@ class LocalStoryFallback(unittest.TestCase):
  def test_existing_psram_reserve_is_preserved_and_retried(self):self.run_case('reserve')
  def test_worker_frames_keep_their_native_identity(self):self.run_case('worker')
  def test_clear_removes_a_previous_image(self):self.run_case('clear')
+
+ def test_oversized_story_keeps_a_valid_unicode_local_illustration_prefix(self):self.run_case('long_text')
+ def test_native_worker_retries_after_memory_admission_without_duplicate_tasks(self):self.run_case('worker_retry')
+ def test_missing_worker_buffer_preserves_local_fallback_and_retries_later(self):self.run_case('worker_oom')

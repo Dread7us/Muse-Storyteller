@@ -20,13 +20,12 @@ script or move the word-follow anchors.
 
 ## Read or watch
 
-- Tap the small **×** in the main conversation panel to uncover the artwork.
+- Tap the small **×** to uncover the artwork, keeping a single-line spoken caption immediately above the playback row. The caption has no panel background; a thin text outline provides contrast on light and dark images.
 - Tap the floating **Text** button to bring the panel back. Its size and Follow
   preference are retained; the current word is refreshed, including while paused.
 - **Stop**, **Pause/Resume** and **Restart** remain available while the panel is
   hidden. Narration and scene progression continue.
-- The artwork fits above the playback row. Extra captions are hidden with the
-  reader so they cannot cover the picture.
+- The artwork fits above the playback row. The extra illustration title is hidden while the single-line spoken caption follows actual playback position, including when paused.
 
 The panel opens normally after reboot. Offline Transcribe, Live conversation and
 the Library keep their essential text panels visible.
@@ -44,7 +43,7 @@ in place; it cannot cancel a story or switch its voice.
 If the background worker cannot start within its network/DMA memory reserve,
 local frames can still be drawn in PSRAM at scene changes. The plan is cached;
 unchanged frames do no redraw work. This local path makes no network request and
-does not lower the network worker's memory guard.
+does not lower the network worker's memory guard. Native artwork admission is retried as resources recover, and its input buffer is allocated before the worker starts.
 
 Native Muse generation uses the tools already included in the signed-in account.
 It may count toward that account's allowance. This feature adds no new provider,
@@ -82,3 +81,10 @@ JPEG names with bounded byte sizes are fetched; provider output and account
 credentials never enter device captions or public diagnostics. Online artwork is
 not currently archived to SD with a saved chat. Offline graphics can be rebuilt
 from its text.
+
+Story detection recognizes spoken variants such as “creepy pasta” as well as
+“creepypasta,” plus explicit requests for background art or illustrations. Completed
+reply text reaches the artwork path before audio verification inserts the reader
+message, so local covers need not wait for narration preparation. Oversized input
+retains a bounded, UTF-8-safe local illustration prefix; native image verification
+still requires the exact supported source and matching hashes.

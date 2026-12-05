@@ -15,7 +15,7 @@ static bool word(const char *text,size_t len,const char *wanted){
 bool muse_story_requested(const char *s){
  if(!s)return false;
  size_t n=strlen(s);
- const char *keys[]={"story","stories","tale","fairytale","creepypasta","bedtime","fable",NULL};
+ const char *keys[]={"story","stories","tale","fairytale","creepypasta","creepypastas","creepy pasta","creepy pastas","creep pasta","bedtime","fable","artwork","story art","background art","cover art","illustrations",NULL};
  for(unsigned i=0;keys[i];i++)if(word(s,n,keys[i]))return true;
  return false;
 }

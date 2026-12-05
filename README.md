@@ -2,7 +2,7 @@
 
 # Muse Storyteller
 
-**Edition v0.17.2 · clear offline listening cues and an unobstructed story view**
+**Edition v0.17.4 · clear offline listening cues and an unobstructed story view**
 
 ### A small companion. A better voice. Stories worth listening to.
 
@@ -32,31 +32,31 @@ This community edition adds the speech, reader, recorder, and control experience
 
 ## New in v0.17
 
-- **Know when to speak.** Open **Settings → Offline transcribe**, tap **Record**, and wait for green **SPEAK NOW**. Clear microphone, saving, reading and paused cues replace guesswork. [Offline guide](docs/OFFLINE_TRANSCRIBE.md)
-- **Let the artwork breathe.** Tap **×** on the main conversation panel. A small **Text** button restores the reader, its Follow preference and the current highlighted word—even while paused. [Story controls](docs/ILLUSTRATED_STORIES.md#read-or-watch)
+- **Know when to speak.** Open **Settings → Offline transcribe**, tap the microphone card or **Record**, and wait for green **SPEAK NOW**. An animated input waveform and Quiet/Good/Loud feedback show actual captured sound; saving, reading and paused cues remain distinct. [Offline guide](docs/OFFLINE_TRANSCRIBE.md)
+- **Let the artwork breathe.** Tap **×** to collapse the main conversation panel to an outlined, background-free caption above the playback buttons. A small **Text** button restores the reader, its Follow preference and the current highlighted word—even while paused. [Story controls](docs/ILLUSTRATED_STORIES.md#read-or-watch)
 
 ## On the device
 
-Real device captures from **v0.17.1–v0.17.2**, using a public test story and an empty transcription session. Story images are cropped to omit the account/status header; interface pixels are unchanged. Click any image for the full published capture. [Screenshot notes](docs/SCREENSHOTS.md)
+Real device captures from **v0.17.4**, using a public test story and an empty transcription session. Story images are cropped to omit the account/status header; interface pixels are unchanged. Click any image for the full published capture. [Screenshot notes](docs/SCREENSHOTS.md)
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="docs/assets/screenshots/offline-ready.png"><img src="docs/assets/screenshots/offline-ready.png" width="320" alt="Offline Transcribe ready screen with a microphone card and Record button"></a><br>
-      <strong>Ready means ready to start</strong><br>
-      <sub>Tap Record, then wait for the green cue.</sub>
+      <a href="docs/assets/screenshots/offline-ready.png"><img src="docs/assets/screenshots/offline-ready.png" width="320" alt="Offline Transcribe ready screen with a tappable microphone card and a blank new-session reader"></a><br>
+      <strong>Start with a clean slate</strong><br>
+      <sub>Tap the microphone card or Record; wait for green.</sub>
     </td>
     <td align="center" width="50%">
       <a href="docs/assets/screenshots/offline-listening.png"><img src="docs/assets/screenshots/offline-listening.png" width="320" alt="Green SPEAK NOW microphone card with live input bars and transcription activity"></a><br>
       <strong>Green means you can speak</strong><br>
-      <sub>The live meter and pending-phrase count stay visible.</sub>
+      <sub>The real input waveform animates as sound is captured.</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
       <a href="docs/assets/screenshots/story-artwork.png"><img src="docs/assets/screenshots/story-artwork.png" width="320" alt="Story illustration with the reader dismissed, a Text control and available playback controls"></a><br>
       <strong>Give the artwork the screen</strong><br>
-      <sub>Tap × to hide the reader; Text brings it back.</sub>
+      <sub>Tap × for artwork plus a caption; Text restores the card.</sub>
     </td>
     <td align="center" width="50%">
       <a href="docs/assets/screenshots/story-reader.png"><img src="docs/assets/screenshots/story-reader.png" width="320" alt="Restored translucent reader with a highlighted word and Resume playback control"></a><br>
@@ -76,7 +76,7 @@ Reconnect lookup reuses the existing background worker, avoiding a new internal-
 
 The microphone card clearly separates **READY TO RECORD**, **SPEAK NOW**, **SAVING LAST WORDS**, **READING ALOUD**, and **PLAYBACK PAUSED**. Speak only after the card turns green and says **SPEAK NOW**. This requires a confirmed active recording and fresh capture frames. The input waveform follows the real microphone level; ongoing decoding is shown separately, so you can keep talking while phrases are processed. Missing frames or stale Module status change the cue to **WAIT / MIC CHECK**.
 
-On the normal conversation panel, tap **×** to uncover the story artwork. A small **Text** button restores the panel with your Follow preference retained and the current spoken word refreshed. Narration, scene changes and playback controls continue while text is hidden. Offline transcription, Live conversation and the Library keep their essential text panels visible. This view preference resets at reboot. If the network artwork worker cannot start within its DMA-memory reserve, local illustrations can still be prepared in PSRAM at scene changes. That fallback makes no network request and leaves the network reserve unchanged.
+On the normal conversation panel, tap **×** to uncover the story artwork. A small **Text** button restores the panel with your Follow preference retained and the current spoken word refreshed. The single-line caption follows actual playback word positions, with a thin dark text outline for contrast over artwork. Narration, scene changes and playback controls continue while the card is hidden. Offline transcription, Live conversation and the Library keep their essential text panels visible. This view preference resets at reboot. If the network artwork worker cannot start within its DMA-memory reserve, local illustrations can still be prepared in PSRAM at scene changes. That fallback makes no network request and leaves the network reserve unchanged.
 
 Open **Settings → Offline transcribe** (the first Settings row) for a full-screen local reader. **New** clears the view for a fresh session while keeping earlier recordings saved. Tap **Record**, wait for the green **SPEAK NOW** cue, and speak naturally. Whisper Base detects the language and creates an English translation after each short phrase. **Save** drains the final phrase and keeps both the original transcription and English text on the Module. Audio saving is optional and off by default. No Muse request or internet speech service is used.
 

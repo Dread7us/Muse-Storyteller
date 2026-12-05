@@ -55,3 +55,15 @@ Rebooting into Offline Transcribe never starts recording automatically.
 
 See [device captures](../README.md#on-the-device),
 [validation scope](VALIDATION.md) and [SD exports](MICROSD.md).
+
+## Tappable microphone card
+
+Tap the large microphone card to start from Ready or Saved, and tap it again while
+SPEAK NOW is green to Save. The footer Record and Save buttons remain available.
+Starting, saving, microphone checks and readback disable the card action.
+
+The animated waveform shows a short history of the actual microphone input level.
+Quiet / Good / Loud describes signal level, not recognition accuracy. It is flat
+when capture is not confirmed; processing activity cannot imitate captured speech.
+New and Record clear the reading area immediately. Older sessions remain in Tools;
+a new session's status cannot carry over the previous session's text.

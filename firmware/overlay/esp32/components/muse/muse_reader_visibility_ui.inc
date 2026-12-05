@@ -3,7 +3,84 @@
  * settings.
  */
 static lv_obj_t *s_conversation_close_button, *s_conversation_restore_button;
+static lv_obj_t *s_conversation_caption[5];
+static uint32_t s_caption_line_version = UINT32_MAX;
+static size_t s_caption_line_start, s_caption_line_end;
+EXT_RAM_BSS_ATTR static char s_caption_raw[385], s_caption_plain[1153];
+EXT_RAM_BSS_ATTR static uint16_t s_caption_positions[385];
+static char s_caption_line[385];
 static void conversation_size(void);
+static int32_t conversation_caption_width(const char *text, size_t bytes) {
+  lv_text_attributes_t attributes = {0};
+  return lv_text_get_width(text, bytes, &lv_font_montserrat_14, &attributes);
+}
+
+/* One readable line, without a panel. The four dark text copies form a thin
+ * outline over either bright or dark artwork. No background rectangle is drawn.
+ * Its phrase window follows real playback word offsets, including a pause. */
+static void conversation_caption_tick(const char *fallback) {
+  if (!s_conversation_caption[4]) return;
+  bool show = s_conversation_dismissed && !s_transcribe_screen &&
+              !s_archive_visible && !muse_live_active();
+  for (unsigned i = 0; i < 5; i++)
+    lv_obj_set_flag(s_conversation_caption[i], LV_OBJ_FLAG_HIDDEN, !show);
+  if (!show) return;
+  muse_module_llm_status_t status; muse_module_llm_status(&status);
+  size_t begin = 0, end = 0;
+  bool mapped = (status.word_active || (status.paused && status.word_end > status.word_start)) &&
+      muse_conversation_word_position(s_conversation_version, status.word_start,
+                                     status.word_end, &begin, &end);
+  bool changed = false;
+  if (mapped && (s_caption_line_version != s_conversation_version ||
+                 begin < s_caption_line_start || end > s_caption_line_end)) {
+    s_caption_line_version = s_conversation_version;
+    s_caption_line_start = begin;
+    const char *source = s_conversation_text + begin;
+    size_t n = strcspn(source, "\r\n");
+    if (n >= sizeof(s_caption_raw)) n = sizeof(s_caption_raw) - 1;
+    while (n && ((unsigned char)source[n] & 0xc0) == 0x80) n--;
+    memcpy(s_caption_raw, source, n); s_caption_raw[n] = 0;
+    if (!muse_rich_render(s_caption_raw, s_caption_plain, sizeof(s_caption_plain),
+                          s_caption_positions, 385)) {
+      strlcpy(s_caption_plain, s_caption_raw, sizeof(s_caption_plain));
+      unsigned chars = 0;
+      for (size_t i = 0; i <= n; i++) {
+        s_caption_positions[i] = chars;
+        if (i < n && ((unsigned char)s_caption_raw[i] & 0xc0) != 0x80) chars++;
+      }
+    }
+    size_t fit = 0, space = 0, chars = 0, chosen_chars = 0;
+    while (s_caption_plain[fit]) {
+      size_t bytes = 1;
+      muse_reader_decode(s_caption_plain + fit, strlen(s_caption_plain + fit), &bytes);
+      if (conversation_caption_width(s_caption_plain, fit + bytes) > s_w - 16) break;
+      if (s_caption_plain[fit] == ' ') { space = fit; chosen_chars = chars; }
+      fit += bytes; chars++;
+    }
+    if (s_caption_plain[fit] && space) { fit = space; chars = chosen_chars; }
+    if (fit >= sizeof(s_caption_line)) fit = sizeof(s_caption_line) - 1;
+    memcpy(s_caption_line, s_caption_plain, fit); s_caption_line[fit] = 0;
+    size_t raw_end = 0;
+    while (raw_end < n && s_caption_positions[raw_end] < chars) raw_end++;
+    s_caption_line_end = begin + raw_end;
+    changed = true;
+  } else if (!mapped) {
+    char line[sizeof(s_caption_line)];
+    strlcpy(line, fallback ? fallback : "", sizeof(line));
+    for (char *p = line; *p; p++) if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+    if (strcmp(s_caption_line, line)) {
+      strlcpy(s_caption_line, line, sizeof(s_caption_line)); changed = true;
+    }
+    s_caption_line_version = UINT32_MAX;
+  }
+  static const int dx[] = {-1, 1, 0, 0, 0}, dy[] = {0, 0, -1, 1, 0};
+  int y = s_h - (s_transport_visible ? 53 : 27);
+  for (unsigned i = 0; i < 5; i++) {
+    lv_obj_set_pos(s_conversation_caption[i], 8 + dx[i], y + dy[i]);
+    if (changed || strcmp(lv_label_get_text(s_conversation_caption[i]), s_caption_line))
+      lv_label_set_text(s_conversation_caption[i], s_caption_line);
+  }
+}
 
 static bool conversation_can_dismiss(void) {
   return !s_transcribe_screen && !s_archive_visible && !muse_live_active();
@@ -29,6 +106,8 @@ static void conversation_set_dismissed(bool hidden) {
       lv_obj_has_flag(s_conversation, LV_OBJ_FLAG_HIDDEN) == hidden)
     return;
   s_conversation_dismissed = hidden;
+  s_caption_line_version = UINT32_MAX;
+  s_caption_line_end = 0;
   if (s_conversation)
     lv_obj_set_flag(s_conversation, LV_OBJ_FLAG_HIDDEN, hidden);
   if (!hidden) {
@@ -118,4 +197,14 @@ static void conversation_visibility_build(lv_obj_t *face) {
   lv_obj_add_flag(s_conversation_restore_button, LV_OBJ_FLAG_HIDDEN);
   lv_obj_add_event_cb(s_conversation_restore_button,
                       conversation_visibility_click, LV_EVENT_CLICKED, NULL);
+  for (unsigned i = 0; i < 5; i++) {
+    s_conversation_caption[i] = make_label(face, &lv_font_montserrat_14,
+                                          i == 4 ? 0xf9f3ff : 0x080511);
+    lv_obj_set_size(s_conversation_caption[i], s_w - 16, 19);
+    lv_obj_set_style_text_align(s_conversation_caption[i], LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_bg_opa(s_conversation_caption[i], LV_OPA_TRANSP, 0);
+    lv_label_set_long_mode(s_conversation_caption[i], LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_add_flag(s_conversation_caption[i], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(s_conversation_caption[i], LV_OBJ_FLAG_CLICKABLE);
+  }
 }

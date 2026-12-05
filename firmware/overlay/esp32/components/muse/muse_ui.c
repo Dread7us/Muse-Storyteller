@@ -1070,6 +1070,7 @@ static void transcribe_size(void);
 static void transcribe_tick(void);
 static bool transcribe_playback_tick(void);
 static void transcribe_action(int action);
+static void transcribe_header_tap(void);
 static uint32_t s_conversation_latest_char, s_conversation_word_seen = UINT32_MAX;
 static int s_conversation_follow_mode = -1;
 static bool s_conversation_preview;
@@ -1341,7 +1342,7 @@ void muse_ui_preview_volume(int pct){s_preview_volume=pct>=0 && pct<=100?pct:-1;
 #if LV_USE_SNAPSHOT
 static volatile int s_playback_test_action=-1;
 static int s_playback_test_volume=-1;
-void muse_ui_bench_playback(int action){if(action>=0 && action<=86)s_playback_test_action=action;}
+void muse_ui_bench_playback(int action){if(action>=0 && action<=87)s_playback_test_action=action;}
 #endif
 static void playback_pause_clicked(lv_event_t *e){
     (void)e;muse_state_poke();muse_module_llm_status_t st;muse_module_llm_status(&st);
@@ -1482,6 +1483,7 @@ static void playback_button_tick(void)
         int action=s_playback_test_action;s_playback_test_action=-1;
         if(action==85 && !lv_obj_has_flag(s_conversation_close_button,LV_OBJ_FLAG_HIDDEN))lv_obj_send_event(s_conversation_close_button,LV_EVENT_CLICKED,NULL);
         if(action==86 && !lv_obj_has_flag(s_conversation_restore_button,LV_OBJ_FLAG_HIDDEN))lv_obj_send_event(s_conversation_restore_button,LV_EVENT_CLICKED,NULL);
+        if(action==87)transcribe_header_tap();
         if(action==68)updates_clicked(NULL);
         if(action==69)muse_notifications_speak(0);
         if(action==28)s_conversation_version=UINT32_MAX;
@@ -1540,7 +1542,7 @@ static void playback_button_tick(void)
         muse_chat_retry_status(&retry);
         printf("@connection_retry {\"active\":%s,\"connecting\":%s,\"sent\":%s,\"blocked\":%s,\"cancelling\":%s,\"attempts\":%u,\"seconds\":%u,\"http\":%u,\"visible\":%s}\n",retry.active?"true":"false",retry.connecting?"true":"false",retry.sent?"true":"false",retry.blocked?"true":"false",retry.cancelling?"true":"false",retry.attempts,retry.seconds,retry.http_status,retry_visible?"true":"false");
         printf("@startup {\"enabled\":%s,\"visible\":%s,\"version\":\"%s\"}\n",muse_settings_startup_splash()?"true":"false",muse_startup_visible()?"true":"false",MUSE_STORYTELLER_VERSION);
-        printf("@reader_visibility {\"dismissed\":%s,\"panel_visible\":%s,\"restore_visible\":%s,\"close_visible\":%s,\"story_visible\":%s,\"word_version\":%u,\"follow_enabled\":%s,\"following\":%s,\"highlight\":%s,\"caption_visible\":%s}\n",s_conversation_dismissed?"true":"false",lv_obj_has_flag(s_conversation,LV_OBJ_FLAG_HIDDEN)?"false":"true",lv_obj_has_flag(s_conversation_restore_button,LV_OBJ_FLAG_HIDDEN)?"false":"true",lv_obj_has_flag(s_conversation_close_button,LV_OBJ_FLAG_HIDDEN)?"false":"true",s_story_pixels&&!lv_obj_has_flag(s_story_image,LV_OBJ_FLAG_HIDDEN)?"true":"false",(unsigned)st.word_version,(muse_settings_speech_follow()||s_transcribe_screen)?"true":"false",s_conversation_follow?"true":"false",s_reader_selection_start!=LV_LABEL_TEXT_SELECTION_OFF && s_reader_selection_end>s_reader_selection_start?"true":"false",(!lv_obj_has_flag(s_caption_lbl,LV_OBJ_FLAG_HIDDEN)||(s_reply_lbl&&!lv_obj_has_flag(s_reply_lbl,LV_OBJ_FLAG_HIDDEN)))?"true":"false");
+        printf("@reader_visibility {\"dismissed\":%s,\"panel_visible\":%s,\"restore_visible\":%s,\"close_visible\":%s,\"story_visible\":%s,\"word_version\":%u,\"follow_enabled\":%s,\"following\":%s,\"highlight\":%s,\"caption_visible\":%s}\n",s_conversation_dismissed?"true":"false",lv_obj_has_flag(s_conversation,LV_OBJ_FLAG_HIDDEN)?"false":"true",lv_obj_has_flag(s_conversation_restore_button,LV_OBJ_FLAG_HIDDEN)?"false":"true",lv_obj_has_flag(s_conversation_close_button,LV_OBJ_FLAG_HIDDEN)?"false":"true",s_story_pixels&&!lv_obj_has_flag(s_story_image,LV_OBJ_FLAG_HIDDEN)?"true":"false",(unsigned)st.word_version,(muse_settings_speech_follow()||s_transcribe_screen)?"true":"false",s_conversation_follow?"true":"false",s_reader_selection_start!=LV_LABEL_TEXT_SELECTION_OFF && s_reader_selection_end>s_reader_selection_start?"true":"false",((!lv_obj_has_flag(s_caption_lbl,LV_OBJ_FLAG_HIDDEN)||(s_reply_lbl&&!lv_obj_has_flag(s_reply_lbl,LV_OBJ_FLAG_HIDDEN)))||(s_conversation_caption[4]&&!lv_obj_has_flag(s_conversation_caption[4],LV_OBJ_FLAG_HIDDEN)))?"true":"false");
         printf("@loading_ui {\"visible\":%s,\"progress_percent\":%d,\"remaining_percent\":%u,\"seconds\":%u,\"late\":%s}\n",s_loading_visible?"true":"false",s_loading_bar?(int)lv_bar_get_value(s_loading_bar):0,100u-s_loading_view.progress_percent,s_loading_view.seconds,s_loading_view.late?"true":"false");
         printf("@playback_ui {\"speaker\":%s,\"restart_available\":%s,\"transport_busy\":%s,\"brightness\":%d,\"speed\":%d,\"paused\":%s,\"requested\":%s,\"visible\":%s,\"reader_size\":%d,\"settings\":%s,\"subpage\":%s,\"volume\":%d,\"preview_volume\":%d,\"touch_presses\":%lu}\n",muse_settings_speaker_on()?"true":"false",muse_chat_playback_can_restart()?"true":"false",muse_chat_playback_busy()?"true":"false",muse_settings_brightness(),muse_settings_speech_speed(),st.paused?"true":"false",st.pause_requested?"true":"false",visible?"true":"false",s_conversation_size_mode,s_tv && lv_tileview_get_tile_active(s_tv)==s_settings?"true":"false",muse_settings_ui_in_subpage()?"true":"false",muse_settings_volume(),s_preview_volume,(unsigned long)s_touch_presses);fflush(stdout);
         uint32_t model_version=0;unsigned model_count=0;size_t model_bytes=0;muse_conversation_diagnostic(&model_version,&model_count,&model_bytes);
@@ -3111,6 +3113,7 @@ static void update_status(muse_mode_t mode, float now)
         lv_obj_add_flag(s_caption_lbl,LV_OBJ_FLAG_HIDDEN);
         if(s_reply_lbl)lv_obj_add_flag(s_reply_lbl,LV_OBJ_FLAG_HIDDEN);
     }
+    conversation_caption_tick(caption);
 #endif
 }
 

@@ -1,5 +1,16 @@
 # Release history
 
+## 0.17.4 — Safe caption measurement
+
+- Pass initialized text-layout attributes to the installed LVGL width API, fixing the caption-view panic found during physical replay checks. Add a native regression for that calling convention.
+- Route the diagnostic header-click check through the offline workspace so it exercises the same guarded click handler as touch input.
+
+## 0.17.3 — Real input feedback and reliable story admission
+
+- Make the microphone card a guarded Record/Save shortcut, animate a real input-level history, and label Quiet/Good/Loud. Keep New and new capture sessions blank until their own words arrive.
+- Recognize spoken story/artwork variants, deliver completed story text before audio verification, and retry deferred native-art worker admission without reducing memory or audio guards. Preserve a valid local prefix for oversized art input.
+- Keep an outlined, background-free single-line caption above the playback row when the reader is dismissed. Use real playback word positions and retain paused-word restoration.
+
 ## 0.17.2 — Clear artwork and paused-word restoration
 
 - Hide legacy one-line captions along with the dismissed reader so they cannot cover the artwork.
