@@ -4,6 +4,20 @@ Development reference: one physical Core2 v1.1 + Module LLM stack, tested during
 October–December 2026. These statements describe observed development checks, not
 certification of every installation or a promise about all future upstream versions.
 
+## Edition 0.17.6 — Speech-service interruption recovery
+
+- All 362 source tests passed on Python 3.12 in isolated Linux. The new executable check compiles the production probe response handler: rejected probes use cancellation, wrong request/session/generation responses are ignored, and an idle player without a receipt is not successful completion. The Core2 ESP-IDF build passed.
+- The final 0.17.6 image passed guarded application-only write/readback and boot verification. Restarting the Module speech service during a public Piper sample recovered to Ready in 30.62 seconds, including service/model startup; Restart then played and Stop worked. No CPU fault was observed. This is a recovery measurement, not normal voice-start latency. Saved sign-in and Aria/60% were retained. Original recording/text hashes, unaffected Module components and archive integrity matched the pre-repair baseline; SuperDisplay remained running without a routing or configuration change.
+
+## Edition 0.17.5 — Offline dictation and completion recovery
+
+- All 361 source tests passed on Python 3.12 in isolated Linux, including executable C receipt-policy checks, raw-file preservation, repetition safeguards, ordered queued-audio coalescing and saved inactive-status recovery. The ESP-IDF 6.0.1 Core2 application build passed.
+- On the reference Module, the installed English recognizer processed a 19.7-second locally synthesized English sample in 4.316 seconds and returned 56 recognized words. English was explicitly selected; no detection confidence was invented. The retained public Spanish clip was detected as Spanish and translated in 6.477 seconds. These are two controlled decoder checks, not a microphone accuracy or universal latency claim.
+- The guarded Module update retained all original text/language files, unchanged voice/player components and archive integrity. The first Core2 application passed write/readback, healthy boot and saved sign-in/Aria/60% checks. A subsequent test-only rebuild enables the language-selection bench control; the edition version is unchanged because user-facing behavior is unchanged.
+- The final test-instrumented application passed guarded write/readback and healthy boot with saved sign-in and Aria/60%. A temporary local test service deliberately discarded the first completed speech event. A matching joined receipt was returned 0.580 seconds later, and the physical reader advanced to the next page and completed both pages. Pause froze the word position; Resume advanced it, and Stop/Restart worked. No CPU fault was observed.
+- The English-only Tools selection was visually verified, and the following real-microphone session reached SPEAK NOW and submitted the English-only recording mode. The input was quiet; this is a capture/control test, not a fresh owner pronunciation/accuracy test. New returned to a blank reader. Both diagnostic sessions were archived separately, and the normal Module service was restored. A fresh owner English dictation test remains pending.
+- Original text/language files and the conversation archive were preserved; the voice model, pronunciation, audio-player components and saved preferences were retained. No ADB server, tablet route or SuperDisplay configuration was changed.
+
 ## Edition 0.17.4 — Input feedback and collapsed captions
 
 - All 349 source tests passed on Python 3.12 in isolated Linux. All 52 affected native Windows cases, including the caption-API regression, also passed. The ESP-IDF 6.0.1 application build passed. A real 0.17.3 replay exposed a null text-layout-options pointer in the new caption width call; the captured panic decoded to that call. Edition 0.17.4 supplies initialized LVGL attributes, and its new executable regression checks that contract.

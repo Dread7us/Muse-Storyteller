@@ -1,5 +1,17 @@
 # Release history
 
+## 0.17.6 — Recover a restarted speech service
+
+- Treat a rejected active-playback status probe as an interrupted operation. Use the existing cancellation and Module re-discovery handshake rather than waiting on a service that no longer owns the playback generation.
+- Keep confirmed completion separate from interruption; retain the v0.17.5 language, repetition, backlog and playback-receipt repairs.
+
+## 0.17.5 — English dictation and readback recovery
+
+- Add a saved English-only / Auto + translate selector in Offline Transcribe Tools. English-only uses one recognition pass, without an automatic language guess; Auto retains multilingual transcription and English translation.
+- Detect long decoder repetition loops conservatively in formatted/readback text, with an explicit omission warning. Keep original transcription and raw English files unchanged. Coalesce queued adjacent audio within bounded decoder windows rather than exhausting the small phrase queue as quickly.
+- Retain bounded, generation-specific playback completion receipts. Probe the Module independently while speaking so a lost terminal message cannot leave the reader stuck. Idle without a successful receipt is an interruption, not an excuse to skip unread text. Paused or buffering players remain active.
+- Clear stale capture/backlog indicators when a recording is released. Preserve Aria/Piper preferences, recordings, archives and pairing.
+
 ## 0.17.4 — Safe caption measurement
 
 - Pass initialized text-layout attributes to the installed LVGL width API, fixing the caption-view panic found during physical replay checks. Add a native regression for that calling convention.

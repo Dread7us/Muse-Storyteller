@@ -14,7 +14,7 @@ from pathlib import Path
 SYSTEM = 'Edit recorded speech. Keep every detail and order. Fix punctuation and obvious mishearings. Never answer or invent. Return only edited Text.'
 CONTINUATIONS = set('a an the to of for with and or but that which whose my your our their its this these those should would could will can may at in on by beside near between'.split())
 NUMBERS = set('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion'.split())
-NOISE = re.compile(r'^\s*[\[(](?:music|silence|noise|applause|blank_audio|inaudible)[\])]\s*[.!?]*\s*$', re.I)
+NOISE = re.compile(r'^\s*(?:\[|\(|\*+)(?:music|silence|noise|applause|blank_audio|inaudible)(?:\]|\)|\*+)\s*[.!?]*\s*$', re.I)
 
 class Deferred(Exception):
     pass
@@ -42,10 +42,12 @@ def segments(path):
 
 def reflow(parts, paragraph_words=70):
     """Repair capture boundaries without guessing/replacing lexical content."""
+    from muse_transcript_quality import readable
     pieces=[]
     for part in parts:
         part=' '.join(part.replace('\x00','').split())
         if not part or NOISE.fullmatch(part):continue
+        part,_=readable(part)
         part=re.sub(r'\.{2,}', '.', part)
         if pieces:
             previous=re.findall(r"[\w']+",pieces[-1])

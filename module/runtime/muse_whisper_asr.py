@@ -44,7 +44,7 @@ def multilingual_decode(pcm,decode,held=None):
 
 class WhisperASR:
  def __init__(self,gain=lambda:100,capture_endpoint='ipc:///tmp/llm/pcm.cap.socket',startup_timeout=90):
-  self.warm_seconds=0.;self.warmed=False;self.last_frame=0.;self.gain=gain;self.endpoint=capture_endpoint;self.stop=threading.Event();self.ready=threading.Event();self.frame=threading.Event();self.lock=threading.RLock();self.jobs=queue.Queue(6);self.outputs=queue.Queue();self.epoch=0;self.finished=threading.Event();self.finished.set();self.failure=None;self.busy=False;self.proc=None;self.count=0;self.last_decode=0.;self.finish_at=None;self.preroll_blocked=False;self.segmenter=Segmenter(self._enqueue)
+  self.warm_seconds=0.;self.warmed=False;self.last_frame=0.;self.gain=gain;self.endpoint=capture_endpoint;self.stop=threading.Event();self.ready=threading.Event();self.frame=threading.Event();self.lock=threading.RLock();self.jobs=queue.Queue(12);self.outputs=queue.Queue();self.epoch=0;self.finished=threading.Event();self.finished.set();self.failure=None;self.busy=False;self.proc=None;self.count=0;self.last_decode=0.;self.finish_at=None;self.preroll_blocked=False;self.segmenter=Segmenter(self._enqueue)
   self.multilingual=False;self.last_result={}
   self.worker=threading.Thread(target=self._work,name='whisper-base-worker',daemon=True);self.worker.start()
   if not self.ready.wait(startup_timeout):self.close();raise RuntimeError('Whisper-base startup timed out')
@@ -58,6 +58,15 @@ class WhisperASR:
    p=Path('/var/lib/muse-core2-bridge/whisper-asr-status.json');tmp=p.with_suffix('.new');tmp.write_text(json.dumps(dict(model=MODEL,ready=self.ready.is_set() and not self.failure and not self.stop.is_set(),warmed=self.warmed,warm_seconds=round(self.warm_seconds,3),capture_age_seconds=round(time.monotonic()-self.last_frame,3) if self.last_frame else None,busy=self.busy,error=self.failure,chunks=self.count,last_decode_seconds=round(self.last_decode,3))));os.chmod(tmp,0o600);os.replace(tmp,p)
   except OSError:pass
  def _enqueue(self,pcm,overlap):
+  # Under load, combine adjacent pending captures into the decoder's 28-second
+  # window. Preserve every byte and ordering; never merge across session/end.
+  with self.jobs.mutex:
+   pending=self.jobs.queue
+   if len(pending)>=3:
+    for i in range(len(pending)-1):
+     a,b=pending[i],pending[i+1]
+     if a[0]==b[0]==self.epoch and a[3]==b[3] and a[1] is not None and b[1] is not None and len(a[1])+len(b[1])<=28*RATE:
+      pending[i]=(a[0],a[1]+b[1],a[2],a[3]);del pending[i+1];break
   try:self.jobs.put_nowait((self.epoch,pcm,overlap,self.multilingual))
   except queue.Full:self.failure='Whisper recognition backlog is full';self.finished.set()
  def begin(self):
@@ -186,7 +195,10 @@ class WhisperASR:
     if previous_epoch!=epoch:previous='';previous_epoch=epoch;held_language=None
     self.busy=True;self._status();start=time.monotonic()
     if multilingual:text,metadata,held_language=multilingual_decode(pcm,decode,held_language)
-    else:text,metadata=decode(pcm)
+    else:
+     text,metadata=decode(pcm)
+     # English is selected, not detected. Do not invent detection confidence.
+     metadata=dict(original=text,english=text,language='en',language_name='English',confidence=None,language_selected=True)
     text=re.sub(r'\.{2,}$','.',text);text=dedupe(previous,text) if overlap else text
     self.last_decode=time.monotonic()-start;self.count+=1;self.busy=False
     if epoch==self.epoch and any(c.isalnum() for c in text):self.outputs.put((epoch,text,metadata));previous=(previous+' '+text).strip()[-1200:]

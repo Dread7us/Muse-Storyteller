@@ -2,7 +2,7 @@
 
 # Muse Storyteller
 
-**Edition v0.17.4 · clear offline listening cues and an unobstructed story view**
+**Edition v0.17.6 · safer offline dictation and reliable readback completion**
 
 ### A small companion. A better voice. Stories worth listening to.
 
@@ -78,11 +78,11 @@ The microphone card clearly separates **READY TO RECORD**, **SPEAK NOW**, **SAVI
 
 On the normal conversation panel, tap **×** to uncover the story artwork. A small **Text** button restores the panel with your Follow preference retained and the current spoken word refreshed. The single-line caption follows actual playback word positions, with a thin dark text outline for contrast over artwork. Narration, scene changes and playback controls continue while the card is hidden. Offline transcription, Live conversation and the Library keep their essential text panels visible. This view preference resets at reboot. If the network artwork worker cannot start within its DMA-memory reserve, local illustrations can still be prepared in PSRAM at scene changes. That fallback makes no network request and leaves the network reserve unchanged.
 
-Open **Settings → Offline transcribe** (the first Settings row) for a full-screen local reader. **New** clears the view for a fresh session while keeping earlier recordings saved. Tap **Record**, wait for the green **SPEAK NOW** cue, and speak naturally. Whisper Base detects the language and creates an English translation after each short phrase. **Save** drains the final phrase and keeps both the original transcription and English text on the Module. Audio saving is optional and off by default. No Muse request or internet speech service is used.
+Open **Settings → Offline transcribe** (the first Settings row) for a full-screen local reader. **New** clears the view for a fresh session while keeping earlier recordings saved. Tap **Record**, wait for the green **SPEAK NOW** cue, and speak naturally. **Tools → Language** selects **English only** for English dictation, or **Auto + translate** for language detection and English translation. English only avoids a mistaken language guess and a second translation pass. **Save** drains the final phrase and keeps both the original transcription and English text on the Module. Audio saving is optional and off by default. No Muse request or internet speech service is used.
 
 **Read** plays the saved English copy through Piper with the existing word highlighting, follow scrolling, Pause/Resume, Stop and Restart controls. It continues through all pages. **Tools** switches English/Original, browses pages and saved recordings, or enables compressed audio for the next recording. **Muse** saves any active recording before restoring normal online operation; your online voice and volume preferences remain saved. Rebooting into this workspace never starts recording automatically.
 
-This is phrase-based transcription, not an instantaneous word stream. Non-English input requires recognition and translation passes; language detection and translation can be wrong, especially on very short or noisy speech. Both source and translated text are retained for review. The tested AXERA adapter requires the matching offline model/runtime installation described in [validation](docs/VALIDATION.md).
+This is phrase-based transcription, not an instantaneous word stream. Non-English input requires recognition and translation passes; language detection and translation can be wrong, especially on very short or noisy speech. Both source and translated text are retained for review. Obvious decoder repetition loops are flagged and replaced by an explicit warning in the formatted/readback copy; Raw English and Original remain untouched. The tested AXERA adapter requires the matching offline model/runtime installation described in [validation](docs/VALIDATION.md).
 
 Saved English text now joins capture fragments into sentences and readable paragraphs. **Tools → Polish saved text / Local AI** optionally creates a separate edited copy using the installed Qwen 2.5 0.5B model. It visits every section in order, with neighbouring context, shows completed section counts, and supports cancellation and continuing from saved progress. **Formatted / AI copy**, **Raw English** and **Original words** let you compare the results; your source files are never overwritten. SD transcript exports include the English and AI copies plus language metadata.
 

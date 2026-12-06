@@ -23,13 +23,16 @@ class Recorder:
   self.folder=folders[-1]
   try:self.state=json.loads((self.folder/'session.json').read_text(encoding='utf8'))
   except (OSError,ValueError):return
-  if self.state.get('active'):
+  if not self.state.get('active'):
+   if self.state.get('decoding') or self.state.get('queued') or self.state.get('capture_live'):
+    self.state.update(decoding=False,queued=0,capture_live=False);self.persist()
+  else:
    try:
     pending=json.loads((self.folder/'pending.json').read_text(encoding='utf8'))
     if pending.get('text') and (self.folder/'transcript.txt').stat().st_size==pending.get('offset'):
      self.append(pending['text'],partial=True,elapsed=pending.get('seconds',0))
    except (OSError,ValueError):pass
-   self.state.update(active=False,state='interrupted',note='Interrupted recording recovered');self.persist()
+   self.state.update(active=False,state='interrupted',note='Interrupted recording recovered',decoding=False,queued=0,capture_live=False);self.persist()
  def prepare(self,audio=True,purpose="note"):
   self.polisher.stop()
   with self.lock:
@@ -60,12 +63,17 @@ class Recorder:
   self.append(original or text)
   with self.lock:
    with (self.folder/'english.txt').open('a',encoding='utf8') as f:f.write(text.strip()+'\n\n');f.flush();os.fsync(f.fileno())
+   from muse_transcript_quality import readable
+   _,unreliable=readable(text)
    info={k:metadata[k] for k in ('language','language_name','confidence')}
+   info.update(language_selected=bool(metadata.get('language_selected')),repeated_speech=unreliable)
+   if unreliable:self.state['quality_warning']='Repeated decoder output omitted in formatted view; originals kept'
    info['seconds']=self.state['seconds']
    with (self.folder/'languages.jsonl').open('a',encoding='utf8') as f:f.write(json.dumps(info,ensure_ascii=False)+'\n');f.flush();os.fsync(f.fileno())
    self.state.update(language=metadata['language_name'],confidence=metadata['confidence'])
  def translation_page(self,folder,page,original,view=0):
   from muse_transcript_polish import current_copy,reflow,segments
+  from muse_transcript_quality import readable
   kind='original' if original else 'raw' if view==2 else 'formatted'
   path=folder/('transcript.txt' if original else 'english.txt')
   polished=current_copy(folder) if not self.state.get('active') else None
@@ -73,7 +81,9 @@ class Recorder:
   elif view==4:raise ValueError('AI copy changed; restart reading')
   if kind=='formatted':
    if path.stat().st_size<=2*1024**2:lines=reflow(segments(path)).splitlines()
-   else:lines=segments(path)
+   else:lines=(readable(line)[0] for line in segments(path))
+  elif kind=='polished':
+   lines=(readable(line)[0] for line in segments(path))
   else:lines=segments(path)
   # A phrase is a natural page boundary. UTF-8 text never ends inside a word
   # unless that single word itself exceeds the display's bounded wire budget.
@@ -192,7 +202,7 @@ class Recorder:
    return text
  def released(self):
   with self.lock:
-   self.state['active']=False
+   self.state.update(active=False,decoding=False,queued=0,capture_live=False)
    if self.state['state'] in ('recording','saving','starting'):self.state.update(state='saved',note='Saved locally; Muse microphone restored')
    try:self.persist()
    except OSError:pass
@@ -245,7 +255,7 @@ class Recorder:
    if self.partial:self.append(self.partial,partial=True);self.partial=''
    if cancel.is_set():self.state.update(state='interrupted',note='Stopped by device restart; text recovered')
   except Exception as exc:
-   if getattr(exc,'code',None) not in (None,-12):backend.stop_asr()
+   backend.stop_asr()
    failure=True
    with self.lock:self.state.update(state='error',note='Recorder stopped safely; saved text retained')
    if self.partial:

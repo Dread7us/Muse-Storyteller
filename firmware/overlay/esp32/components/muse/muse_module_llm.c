@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "muse_module_llm_protocol.h"
+#include "muse_playback_receipt.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -198,7 +199,9 @@ typedef struct {
     muse_llm_framer_t framer;
     operation_t operation;
     uint32_t nonce, serial, generation, generation_counter, chat_generation, record_epoch;
-    char request_id[48], session[9];
+    char request_id[48], session[9], probe_id[48];
+    int64_t next_probe_at;
+    unsigned missing_playback;
     int64_t deadline, retry_at, next_status_at, waiting_since, pause_since, control_at;
     int64_t next_framing_recovery, buffering_since;
     int64_t control_pending_since,control_recover_at;
@@ -317,6 +320,52 @@ static bool send_command(runtime_t *r, const char *action, const char *text, uns
     return sent;
 }
 
+static void cancel_operation(runtime_t *r, bool failed);
+
+static void playback_probe(runtime_t *r, int64_t now)
+{
+    if (r->operation != OP_SPEAK || now < r->next_probe_at) return;
+    r->next_probe_at = now + 2000000LL;
+    /* Keep the speech request identity intact for word/done/control events. */
+    snprintf(r->probe_id, sizeof(r->probe_id), "probe-%08lx-%08lx",
+             (unsigned long)r->nonce, (unsigned long)++r->serial);
+    char *json = muse_llm_bridge_request(r->probe_id, r->session, "status", r->generation, NULL, 0);
+    if (json) { muse_module_llm_send_line(json); cJSON_free(json); }
+}
+
+static bool playback_probe_reply(runtime_t *r, const muse_llm_reply_t *reply)
+{
+    muse_llm_bridge_event_t event;
+    if (r->operation != OP_SPEAK || !r->probe_id[0] ||
+        !muse_llm_bridge_event(reply, r->session, r->probe_id, r->generation, &event)) return false;
+    if (event.kind == MUSE_LLM_EVENT_ERROR) {
+        /* A restarted service may no longer know this boot/generation. Join
+         * through the existing cancellation/re-discovery path, never mark an
+         * unconfirmed speaker stop as successful completion. */
+        set_playback(MUSE_MODULE_LLM_PLAYBACK_FAILED);
+        cancel_operation(r, true);
+        return true;
+    }
+    if (event.kind != MUSE_LLM_EVENT_READY) return true;
+    const cJSON *d = reply->data;
+    const cJSON *active = cJSON_GetObjectItemCaseSensitive(d,"playback_generation");
+    const cJSON *finished = cJSON_GetObjectItemCaseSensitive(d,"playback_result_generation");
+    const cJSON *result = cJSON_GetObjectItemCaseSensitive(d,"playback_result");
+    int code = cJSON_IsString(result) ? (!strcmp(result->valuestring,"done") ? 1 :
+        !strcmp(result->valuestring,"cancelled") ? 2 : !strcmp(result->valuestring,"error") ? 3 : 0) : 0;
+    muse_receipt_t status = muse_playback_receipt(r->generation,
+        cJSON_IsNumber(active) ? (uint32_t)active->valuedouble : 0,
+        cJSON_IsNumber(finished) ? (uint32_t)finished->valuedouble : 0,
+        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(d,"playback_result_joined")), code,
+        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(d,"busy")), &r->missing_playback);
+    if (status != MUSE_RECEIPT_WAIT) {
+        set_playback(status == MUSE_RECEIPT_DONE ? MUSE_MODULE_LLM_PLAYBACK_DONE : MUSE_MODULE_LLM_PLAYBACK_FAILED);
+        r->operation = OP_NONE; r->deadline = 0; r->pause_since = 0; r->buffering_since = 0;
+        set_status(MUSE_MODULE_LLM_READY, status == MUSE_RECEIPT_DONE ? "HOLD TO TALK" : "PLAYBACK INTERRUPTED; TAP RESTART");
+    }
+    return true;
+}
+
 static void fail(runtime_t *r, const char *detail)
 {
     if (r->operation == OP_SPEAK || r->operation == OP_CANCEL) set_playback(MUSE_MODULE_LLM_PLAYBACK_FAILED);
@@ -325,7 +374,6 @@ static void fail(runtime_t *r, const char *detail)
     set_status(MUSE_MODULE_LLM_ERROR, detail);
 }
 
-static void cancel_operation(runtime_t *r, bool failed);
 
 static void end_listening(runtime_t *r)
 {
@@ -364,6 +412,7 @@ static void on_frame(const char *frame, size_t length, void *context)
     if (muse_live_reply(reply.root,r->session)) {muse_llm_reply_free(&reply);return;}
     if (muse_native_voice_reply(reply.root,r->session)) { muse_llm_reply_free(&reply); return; }
     if (muse_memory_reply(reply.root, r->session)) { muse_llm_reply_free(&reply); return; }
+    if (playback_probe_reply(r, &reply)) { muse_llm_reply_free(&reply); return; }
     muse_llm_bridge_event_t event;
     if (!muse_llm_bridge_event(&reply, r->session, r->request_id, r->generation, &event)) {
         muse_llm_reply_free(&reply);
@@ -573,6 +622,7 @@ static void handle(runtime_t *r, command_t *command)
         }
         new_generation(r);
         r->operation = OP_SPEAK;
+        r->next_probe_at=esp_timer_get_time()+2000000LL;r->missing_playback=0;r->probe_id[0]=0;
         r->pause_since=0;r->control_at=0;r->control_pending_since=0;r->control_recover_at=0;r->control_recoveries=0;
         r->chat_generation = command->chat_generation;
         r->speech_speed=command->speech_speed;strlcpy(r->external_key,command->external_key,sizeof(r->external_key));
@@ -730,6 +780,7 @@ static void runtime_task(void *unused)
             }
         }
         muse_native_voice_status_t native;muse_native_voice_status(&native);
+        playback_probe(&r, now);
         if (ready && !native.active && !muse_live_active() && r.operation == OP_NONE && now >= r.next_status_at &&
             uxQueueMessagesWaiting(s_commands) == 0) {
             r.operation = OP_STATUS;

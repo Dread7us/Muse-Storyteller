@@ -8,9 +8,10 @@ transcripts to Muse or an internet speech service.
 
 1. Open **Settings → Offline transcribe**.
 2. Tap **New** for a clean view. Previous sessions stay saved.
-3. Tap **Record**, then wait for the green **SPEAK NOW** microphone card.
-4. Speak naturally. You can keep talking while earlier phrases are processed.
-5. Tap **Save** when finished. Wait while the final phrase is processed and saved.
+3. In **Tools → Language**, choose **English only** for English speech or **Auto + translate** for multilingual input. This selection is saved.
+4. Tap **Record**, then wait for the green **SPEAK NOW** microphone card.
+5. Speak naturally. You can keep talking while earlier phrases are processed.
+6. Tap **Save** when finished. Wait while the final phrase is processed and saved.
 
 | Cue | What it means | What to do |
 |---|---|---|
@@ -41,7 +42,7 @@ browse saved sessions, or turn on compressed audio for the next recording.
 **Polish saved text / Local AI** creates a separate, conservatively edited copy;
 it never overwrites the original. Cleanup can be cancelled and resumed.
 
-Whisper Base detects the spoken language and produces English after each phrase.
+In **Auto + translate**, Whisper Base detects the spoken language and produces English after each phrase. **English only** uses the existing English recognition path without a language guess or a second translation pass.
 This is phrase-based processing, rather than immediate word-by-word captions.
 Language detection, translation and recognition can be wrong. The small local
 Qwen editor helps with light cleanup; it cannot reliably reconstruct badly
@@ -67,3 +68,17 @@ Quiet / Good / Loud describes signal level, not recognition accuracy. It is flat
 when capture is not confirmed; processing activity cannot imitate captured speech.
 New and Record clear the reading area immediately. Older sessions remain in Tools;
 a new session's status cannot carry over the previous session's text.
+
+## Repetition and interrupted playback
+
+Obvious long repetition loops from the decoder are replaced by a visible
+**Unclear repeated speech omitted** warning in formatted/readback text. This does
+not reconstruct missing speech. **Raw English** and **Original words** keep the
+unmodified recognizer output. Ordinary short repetitions and numeric identifiers
+are retained. Saving compressed audio provides a source for later reprocessing;
+text alone cannot recover words that were never recognized.
+
+The Module retains a small completion receipt for each recent playback generation.
+The reader checks it periodically if the original completion message is lost. It
+advances pages only on confirmed completion. A Module interruption without that
+receipt offers Restart rather than silently skipping the remaining text.

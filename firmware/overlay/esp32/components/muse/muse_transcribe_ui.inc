@@ -388,6 +388,8 @@ static void transcribe_show_tools(void) {
   lv_obj_set_flex_flow(s_transcribe_tools, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_row(s_transcribe_tools, 6, 0);
   const char *titles[] = {"Back to transcript",
+                          muse_settings_transcribe_english() ? "Language: English only"
+                                                             : "Language: Auto + translate",
                           "Polish saved text / Local AI",
                           "Cancel AI cleanup",
                           "Formatted / AI copy",
@@ -400,8 +402,8 @@ static void transcribe_show_tools(void) {
                           s_transcribe_audio ? "Save audio: On"
                                              : "Save audio: Off",
                           "Return to Muse"};
-  const int actions[] = {4, 15, 18, 17, 5, 16, 9, 10, 11, 12, 13, 0};
-  for (unsigned i = 0; i < 12; i++) {
+  const int actions[] = {4, 19, 15, 18, 17, 5, 16, 9, 10, 11, 12, 13, 0};
+  for (unsigned i = 0; i < sizeof(actions)/sizeof(actions[0]); i++) {
     lv_obj_t *b = transcribe_button(s_transcribe_tools, titles[i], actions[i],
                                     0, 0, s_w - 38);
     lv_obj_set_flex_grow(b, 0);
@@ -412,7 +414,7 @@ static void transcribe_show_tools(void) {
       s_transcribe_polish_cancel = b;
       lv_obj_set_flag(b, LV_OBJ_FLAG_HIDDEN, !s_transcribe_view->polishing);
     }
-    if (i > 0 && i < 11)
+    if (actions[i] != 4 && actions[i] != 0)
       lv_obj_set_state(b, LV_STATE_DISABLED,
                        s_transcribe_view->active || s_transcribe_reading ||
                            s_transcribe_wait_page ||
@@ -491,7 +493,8 @@ static void transcribe_action(int action) {
     s_transcribe_blank = true;
     strlcpy(s_transcribe_before_id, v->id, sizeof(s_transcribe_before_id));
     s_conversation_text[0] = 0;
-    if (!muse_memory_recorder_action("rectrans", s_transcribe_audio ? 1 : 0,
+    if (!muse_memory_recorder_action("rectrans", (s_transcribe_audio ? 1 : 0) |
+                                     (muse_settings_transcribe_english() ? 2 : 0),
                                      muse_settings_module_mic_level()))
       strlcpy(s_transcribe_notice, "Microphone busy. Finish playback first.",
               sizeof(s_transcribe_notice));
@@ -548,6 +551,10 @@ static void transcribe_action(int action) {
     muse_memory_recorder_action(action == 11 ? "recprev" : "recnext", 0, 0);
   } else if (action == 13 && !v->active && !s_transcribe_reading) {
     s_transcribe_audio = !s_transcribe_audio;
+    transcribe_show_tools();
+    return;
+  } else if (action == 19 && !v->active && !s_transcribe_reading && !v->polishing) {
+    muse_settings_set_transcribe_english(!muse_settings_transcribe_english());
     transcribe_show_tools();
     return;
   }
@@ -632,6 +639,9 @@ static bool transcribe_playback_tick(void) {
   } else if (action == 80) {
     s_playback_test_action = -1;
     transcribe_action(12);
+  } else if (action == 88) {
+    s_playback_test_action = -1;
+    transcribe_action(19);
   } else if (action >= 71 && action <= 79) {
     s_playback_test_action = -1;
     transcribe_action(action == 71   ? 1

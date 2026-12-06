@@ -132,6 +132,8 @@ class Engine:
         self.native_store = None
         self.session, self.retired_sessions, self.used_generations = None, set(), set()
         self.finished_generations = set()
+        from muse_playback_receipts import PlaybackReceipts
+        self.playback_receipts = PlaybackReceipts()
         self.thread = threading.Thread(target=self.run, name="muse-native-worker", daemon=True)
         self.thread.start()
 
@@ -151,7 +153,7 @@ class Engine:
         current=self.current
         speech=current if current and current.req["action"]=="speak" else None
         self.send(req, "ready", ready=True, busy=busy, asr_model=ASR_MODEL,
-                  tts_model=TTS_MODEL, asr_engine=getattr(self,"recognizer_name",ASR_MODEL), capabilities=CAPABILITIES, playback_paused=speech.actual_paused if speech else False, playback_volume=speech.control.read()[1] if speech else None, playback_applied_volume=speech.applied_volume if speech else None, playback_generation=speech.req["generation"] if speech else None, **self.meter.fields())
+                  tts_model=TTS_MODEL, asr_engine=getattr(self,"recognizer_name",ASR_MODEL), capabilities=CAPABILITIES, playback_paused=speech.actual_paused if speech else False, playback_volume=speech.control.read()[1] if speech else None, playback_applied_volume=speech.applied_volume if speech else None, playback_generation=speech.req["generation"] if speech else None, **self.playback_receipts.fields(req['generation']), **self.meter.fields())
 
     def recorder_command(self,req):
         with self.lock:
@@ -163,7 +165,9 @@ class Engine:
                 level=req['data'].get('offset',100)
                 if type(level) is not int or not 0<=level<=100:raise ValueError('Invalid microphone level')
                 if op=='rectrans' and not getattr(self,'multilingual_available',False):raise ValueError('Offline translation is not ready; restart Module after installation')
-                self.recorder.prepare(req['data'].get('page',1)==1,purpose='chat' if op=='recchat' else 'transcribe' if op=='rectrans' else 'note')
+                mode=req['data'].get('page',1)
+                if type(mode) is not int or not 0<=mode<=3:raise ValueError('Invalid recording mode')
+                self.recorder.prepare(bool(mode&1),purpose='chat' if op=='recchat' else 'transcribe' if op=='rectrans' else 'note')
                 internal=dict(req);internal.update(action='record_begin',request_id='rec-'+uuid.uuid4().hex,generation=0)
                 internal['data']=dict(req['data'],mic_level=level)
                 self.pending=Operation(internal);self.wake.set()
@@ -316,6 +320,7 @@ class Engine:
                 req = operation.req
                 self.meter.block(req["action"] != "listen_begin")
                 cleanup_ok = False
+                playback_result = None
                 try:
                     if operation.cancel.is_set():
                         raise Cancelled()
@@ -331,6 +336,7 @@ class Engine:
                             if self.session != req["session"]:
                                 self.used_generations.clear()
                                 self.finished_generations.clear()
+                                self.playback_receipts.clear()
                             self.session = req["session"]
                         cleanup_ok = True
                         self.ready_event(req)
@@ -360,6 +366,7 @@ class Engine:
                         if operation.cancel.is_set():
                             raise Cancelled()
                         cleanup_ok = True
+                        playback_result = 'done'
                         self.send(req, "done", joined=True)
                     elif req["action"] == "live_begin":
                         from muse_live_audio import LiveAudio,CaptureUnavailable
@@ -376,12 +383,13 @@ class Engine:
                         self.send(operation.end_req or req, 'live_ended', joined=True)
                     elif req["action"] == "record_begin":
                         backend.set_mic_level(req['data'].get('mic_level',100))
-                        multilingual=req['data'].get('op')=='rectrans'
+                        translating=req['data'].get('op')=='rectrans'
+                        multilingual=translating and not (req['data'].get('page',1)&2)
                         try:
                             if multilingual:backend.set_multilingual(True)
                             self.recorder.run(backend,operation.cancel,operation.end)
                         finally:
-                            if multilingual:
+                            if translating:
                                 backend.stop_asr()
                                 backend.set_multilingual(False)
                         cleanup_ok=True
@@ -403,6 +411,7 @@ class Engine:
                     backend.pause_asr()
                     backend.stop_audio()
                     cleanup_ok = True
+                    playback_result = 'cancelled'
                     if not operation.cancel_reqs:
                         self.send(req, "cancelled", joined=True)
                 except BridgeError as exc:
@@ -410,12 +419,15 @@ class Engine:
                     else: backend.stop_asr()
                     backend.stop_audio()
                     cleanup_ok = True
+                    playback_result = 'error'
                     self.fail(operation.end_req or req, exc)
                 finally:
                     backend.word_callback = None
                     backend.word_schedule = []
                     backend.word_timing = None
                     with self.lock:
+                        if req['action']=='speak' and cleanup_ok and playback_result:
+                            self.playback_receipts.finish(req['generation'],playback_result)
                         # submit() can append a cancellation while cleanup is
                         # finishing; hold this lock through final notification.
                         for cancel_req in operation.cancel_reqs:

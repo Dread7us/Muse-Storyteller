@@ -54,6 +54,8 @@ void muse_settings_set_listener(muse_setting_cb_t cb);
 
 int muse_settings_offline_mode(void); /* 0 Muse, 1 local notes, 2 local AI */
 void muse_settings_set_offline_mode(int mode);
+bool muse_settings_transcribe_english(void); /* false: Auto + English translation */
+void muse_settings_set_transcribe_english(bool on);
 int muse_settings_story_art(void); /* 0 off, 1 local graphics, 2 Muse + local */
 void muse_settings_set_story_art(int mode);
 bool muse_settings_offline_read(void);

@@ -1342,7 +1342,7 @@ void muse_ui_preview_volume(int pct){s_preview_volume=pct>=0 && pct<=100?pct:-1;
 #if LV_USE_SNAPSHOT
 static volatile int s_playback_test_action=-1;
 static int s_playback_test_volume=-1;
-void muse_ui_bench_playback(int action){if(action>=0 && action<=87)s_playback_test_action=action;}
+void muse_ui_bench_playback(int action){if(action>=0 && action<=88)s_playback_test_action=action;}
 #endif
 static void playback_pause_clicked(lv_event_t *e){
     (void)e;muse_state_poke();muse_module_llm_status_t st;muse_module_llm_status(&st);
