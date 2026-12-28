@@ -60,6 +60,11 @@ Push the working branch and open a PR targeting `main`. Describe the problem, th
 resulting behavior, validation performed and any remaining limitations. Use a draft
 PR when the work is not ready to merge. Documentation changes use this same process.
 
+GitHub pre-fills the [PR template](.github/pull_request_template.md). Complete its testing,
+screenshot and privacy sections with evidence; explain any not-applicable items. Leave
+the final merge checks unchecked until they are verified on the latest PR head, and
+recheck them after new commits.
+
 `main` is protected with these requirements:
 
 | Rule | Requirement |
