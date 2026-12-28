@@ -453,7 +453,7 @@ private/     Your configuration — ignored, never included in this repository
 This is a focused **edition layer**, not a replacement copy of the entire SDK. Upstream
 files are checked against pinned hashes before our overlay is applied. Updating upstream
 requires review; the preparation tool refuses mismatched files instead of discarding changes.
-[Maintainer workflow →](docs/MAINTAINING.md)
+[Contributing and PR workflow →](CONTRIBUTING.md) · [Maintainer workflow →](docs/MAINTAINING.md)
 
 ## Credits and licenses
 
